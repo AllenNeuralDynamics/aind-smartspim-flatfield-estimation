@@ -6,7 +6,7 @@ Retrospective flatfield estimation for SmartSPIM light-sheet microscopy data. Wh
 
 The estimation itself is done by the [aind-flatfield-correction](https://github.com/AllenNeuralDynamics/aind-flatfield-correction) package (BaSiCPy based). This repository only does the SmartSPIM specific work: it reads the capsule inputs, calls the package for each channel, writes the flatfield files that the SmartSPIM destripe capsule reads, and writes the AIND processing metadata.
 
-A separate flatfield is computed for each channel (laser) and each laser side that has tiles. One flatfield file `estimated_flat_laser_<channel>_side_<side>.tif` is written per channel and side.
+A separate flatfield is computed for each channel (laser) and each laser side that has tiles. One flatfield file `estimated_flat_laser_<channel>_side_<side>.tif` is written per channel and side, with the darkfield it was estimated with, `estimated_dark_laser_<channel>_side_<side>.tif`. The flatfield is valid only with that darkfield.
 
 ---
 
@@ -19,16 +19,21 @@ derivatives/DarkMaster_cropped.tif ┤
                                    ▼
         aind-flatfield-correction (joint fit + parameter search)
         - tiles at pyramid level 2, darkfield subtracted before the fit
+        - pre-fit checks: does the darkfield matter? is the signal concentrated?
+        - darkfield matters: rebuilt from the darkest tiles, used if it passes its checks
+        - concentrated signal: bright planes with one dominant region dropped
         - search for smoothness_flatfield (mandatory)
-        - plausibility check, validation figures
+        - plausibility check, flatfield scaled (99.9th percentile = 1), validation figures
                                    │
                                    ▼
-        flatfield_<channel>_side_<side>_level0.npy + flatfield_<channel>_side_<side>.json
+        flatfield_/darkfield_<channel>_side_<side>_level0.npy + flatfield_<channel>_side_<side>.json
                                    │
-                  ┌────────────────┴────────────────┐
-                  ▼                                 ▼
-   estimated_flat_laser_<channel>_side_<side>.tif  metadata/processing.json
+          ┌────────────────────────┼────────────────────────┐
+          ▼                        ▼                        ▼
+ estimated_flat_laser_…tif  estimated_dark_laser_…tif  metadata/processing.json
 ```
+
+The flatfield is scaled so that its 99.9th percentile, not its mean, is 1: dividing by it brightens the dim edges of the tile and leaves the bright centre unchanged. When the package rebuilds the darkfield from the darkest tiles, `estimated_dark_laser_…tif` is that darkfield instead of `DarkMaster_cropped.tif`, and the destripe capsule must subtract it when it applies the flatfield. The `processing.json` notes and a warning say when this happened, when the darkfield mattered but the rebuilt one failed its checks (the microscope darkfield is then kept), when planes with concentrated signal were dropped, and when the flatfield could not be scaled. `processing.json` keeps a summary of the darkfield decision; the full record is in the package sidecar (`sidecar_path`).
 
 The flatfield is estimated on the raw (not destriped) tiles. The destripe capsule applies it after destriping.
 
@@ -104,7 +109,7 @@ The pipeline is designed to run as a Code Ocean capsule. Place the following fil
 |------|-------------|
 | `metadata.json` | Tile configuration (X/Y positions, laser sides) |
 | `data_description.json` | Dataset metadata |
-| `derivatives/DarkMaster_cropped.tif` | Microscope darkfield. The destripe capsule subtracts the same file. |
+| `derivatives/DarkMaster_cropped.tif` | Microscope darkfield. Subtracted before the fit, unless the package rebuilds the darkfield from the darkest tiles. The darkfield to subtract with the flats is `estimated_dark_laser_<channel>_side_<side>.tif`. |
 | `preprocess_<channel>.json` | Per-channel config with `input_data` and `channel` keys |
 
 Then execute:
@@ -118,11 +123,13 @@ Results are written to `/results/`:
 ```
 results/
 ├── estimated_flat_laser_<channel>_side_<side>.tif  # read by the destripe capsule
+├── estimated_dark_laser_<channel>_side_<side>.tif  # darkfield the flatfield was estimated with
 ├── laser_tiles.json                              # tile-to-side mapping
 ├── flatfield_estimation/<channel>/side_<side>/     # package products
 │   ├── flatfield_<channel>_side_<side>.npy / _level0.npy
 │   ├── darkfield_<channel>_side_<side>.npy / _level0.npy
-│   ├── flatfield_<channel>_side_<side>.json       # parameters, search report, guard verdict, provenance
+│   ├── darkfield_<channel>_side_<side>_failed.npy / _failed_level0.npy  # only when a darkfield was rebuilt: the one set aside
+│   ├── flatfield_<channel>_side_<side>.json       # parameters, checks, plane filter, darkmap, scaling, search report, guard verdict, provenance
 │   ├── metadata/estimation.log                   # package run log
 │   ├── metadata/tiles_<channel>_side_<side>.json # per-tile manifest of the fit
 │   └── <channel>_side_<side>/*.png               # validation figures (always written)
@@ -158,10 +165,17 @@ These are inputs of `run_capsule.py` (`python run_capsule.py --pyramid-level 3`)
 | `--pyramid-level` | `2` | Zarr multiscale level used for the fit |
 | `--search-budget-minutes` | `120` | `--max-search-minutes` of each call (channel and laser side). The package skips the search if the projected cost is more than half of this. |
 | `--darkfield-relative-path` | `derivatives/DarkMaster_cropped.tif` | Microscope darkfield, relative to the data folder |
+| `--scale-flatfield` / `--no-scale-flatfield` | on | Scale the flatfield so its `--scale-percentile` is 1, so the correction almost only brightens |
+| `--scale-percentile` | `99.9` | Percentile of the flatfield mapped to 1, in (0, 100] |
+| `--drop-concentrated-planes` / `--no-drop-concentrated-planes` | on | Drop the bright planes with one dominant bright region, only when the pre-fit check finds concentrated signal |
+| `--darkmap-when-dark-matters` / `--no-darkmap-when-dark-matters` | on | Rebuild the darkfield from the darkest tiles when the pre-fit check finds that the darkfield matters; it is used only if it passes its own checks |
+| `--darkmap-n-tiles` | `12` | Number of darkest tiles the darkfield is rebuilt from |
+
+The last five are grouped in `estimation.CorrectionOptions`. They, `--method fit` and `--upsample` (the capsule reads the full-resolution flatfield and darkfield) are always passed explicitly, so a change of a package default does not change the capsule.
 
 `TILE_PATTERN` in `estimation.py` (`\.zarr$`) is only the default that selects every zarr when no side pattern is given.
 
-The package defaults are used for everything else (joint fit, `ladmap` solver, 2000 planes in total across all tiles). See the package README for its options.
+The package defaults are used for the rest (`ladmap` solver, 2000 planes in total across all tiles). See the package README for its options and for the pre-fit checks.
 
 ---
 
@@ -170,9 +184,9 @@ The package defaults are used for everything else (joint fit, `ladmap` solver, 2
 ### `estimation.py`
 
 ```python
-build_estimate_argv(channel_path, darkfield_path, output_folder, output_name, pyramid_level, max_search_minutes, validate=True, tile_pattern=TILE_PATTERN)
+build_estimate_argv(channel_path, darkfield_path, output_folder, output_name, pyramid_level, max_search_minutes, validate=True, tile_pattern=TILE_PATTERN, options=CorrectionOptions())
 ```
-Builds the package command-line arguments. `--validate` is on by default. `--skip-search` is never added.
+Builds the package command-line arguments. `--validate` is on by default. `--skip-search` is never added. The scaling, plane filter and darkfield rebuild options come from `options`.
 
 ```python
 run_estimate(argv)
@@ -182,12 +196,17 @@ Runs the package estimation.
 ```python
 read_estimation_report(sidecar_path)
 ```
-Reads the package sidecar and returns the plausibility verdict and the search verdict.
+Reads the package sidecar and returns the plausibility verdict and the search verdict. `darkfield_replaced`, `darkfield_rebuild_failed`, `flatfield_scaled` and `planes_dropped` say whether the darkfield was rebuilt, whether a rebuild failed its checks, whether the flatfield was scaled and how many planes were dropped.
 
 ```python
 write_flat(flatfield_path, channel_name, side, results_folder)
 ```
 Writes `estimated_flat_laser_<channel>_side_<side>.tif` (float32) for one channel and laser side.
+
+```python
+write_dark(darkfield_path, channel_name, side, results_folder)
+```
+Writes `estimated_dark_laser_<channel>_side_<side>.tif` (float32): the darkfield the package subtracted for that channel and laser side.
 
 ### `utils.py`
 

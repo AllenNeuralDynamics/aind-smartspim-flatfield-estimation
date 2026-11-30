@@ -20,7 +20,7 @@ from aind_smartspim_flatfield_estimation._types import PathLike
 TILE_PATTERN = r"\.zarr$"
 # Keys of the package sidecar that must exist. A renamed key must not
 # silently become "not suspicious".
-REQUIRED_SIDECAR_KEYS = ("suspicious", "guard", "params")
+REQUIRED_SIDECAR_KEYS = ("suspicious", "guard", "params", "scaling", "plane_filter", "darkmap")
 
 
 class FlatfieldEstimationError(RuntimeError):
@@ -34,6 +34,41 @@ class SearchSkippedError(FlatfieldEstimationError):
         self.reason_by_channel = reason_by_channel
         details = "; ".join(f"{channel}: {reason}" for channel, reason in reason_by_channel.items())
         super().__init__(f"Parameter search skipped. {details}")
+
+
+@dataclass(frozen=True)
+class CorrectionOptions:
+    """
+    Options of the package estimation that the capsule sets explicitly,
+    so that a change of a package default does not change the capsule.
+
+    Attributes
+    ----------
+    scale_flatfield: bool
+        True to save the flatfield with its scale_percentile at 1
+        instead of its mean, so the correction almost only brightens.
+        Default: True
+    scale_percentile: float
+        Percentile of the flatfield mapped to 1, in (0, 100].
+        Default: 99.9, the package default.
+    drop_concentrated_planes: bool
+        True to drop the bright planes with one dominant bright region
+        before the fit. The package drops them only when its pre-fit
+        check finds concentrated signal. Default: True
+    darkmap_when_dark_matters: bool
+        True to rebuild the darkfield from the darkest tiles when the
+        pre-fit check finds that the darkfield matters. The rebuilt
+        darkfield is used only if it passes its own checks. Default: True
+    darkmap_n_tiles: int
+        Number of darkest tiles the darkfield is rebuilt from.
+        Default: 12, the package default.
+    """
+
+    scale_flatfield: bool = True
+    scale_percentile: float = 99.9
+    drop_concentrated_planes: bool = True
+    darkmap_when_dark_matters: bool = True
+    darkmap_n_tiles: int = 12
 
 
 @dataclass
@@ -65,6 +100,27 @@ class EstimationReport:
     def search_skipped(self) -> bool:
         """True if the parameter search did not run."""
         return self.search_reason is not None
+
+    @property
+    def darkfield_replaced(self) -> bool:
+        """True if the package used a darkfield rebuilt from the darkest tiles."""
+        return bool((self.sidecar.get("darkmap") or {}).get("applied"))
+
+    @property
+    def darkfield_rebuild_failed(self) -> bool:
+        """True if the darkfield mattered but the rebuilt one failed its checks."""
+        return (self.sidecar.get("darkmap") or {}).get("passed") is False
+
+    @property
+    def flatfield_scaled(self) -> bool:
+        """True if the package scaled the flatfield."""
+        return bool((self.sidecar.get("scaling") or {}).get("applied"))
+
+    @property
+    def planes_dropped(self) -> int:
+        """Number of planes the concentrated-signal filter dropped."""
+        plane_filter = self.sidecar.get("plane_filter") or {}
+        return int(plane_filter.get("n_dropped", 0)) if plane_filter.get("applied") else 0
 
 
 def build_tile_pattern(tile_ids: Sequence[str]) -> str:
@@ -105,12 +161,14 @@ def build_estimate_argv(
     max_search_minutes: float,
     validate: bool = True,
     tile_pattern: str = TILE_PATTERN,
+    options: CorrectionOptions = CorrectionOptions(),
 ) -> List[str]:
     """
     Builds the command-line arguments for the package estimation.
 
     The list never has --skip-search. The parameter
-    search is mandatory.
+    search is mandatory. --upsample is always passed: the capsule reads
+    the full-resolution flatfield and darkfield.
 
     Parameters
     ----------
@@ -132,11 +190,14 @@ def build_estimate_argv(
     tile_pattern: str
         Regex that selects the tiles. Default: all the zarr tiles.
         Use build_tile_pattern to select the tiles of one side.
+    options: CorrectionOptions
+        Scaling, plane filter and darkfield rebuild options. Every one
+        is passed explicitly. Default: CorrectionOptions()
 
     Returns
     -------
     List[str]
-        Arguments for aind_flatfield_correction ... estimate.main
+        Arguments for aind_flatfield_correction ... cli.main
     """
     argv = [
         str(channel_path),
@@ -154,7 +215,19 @@ def build_estimate_argv(
         "fit",
         "--max-search-minutes",
         str(max_search_minutes),
+        "--upsample",
+        "--scale-flatfield" if options.scale_flatfield else "--no-scale-flatfield",
+        "--scale-percentile",
+        str(options.scale_percentile),
+        "--darkmap-n-tiles",
+        str(options.darkmap_n_tiles),
     ]
+
+    if options.drop_concentrated_planes:
+        argv.append("--drop-concentrated-planes")
+
+    if options.darkmap_when_dark_matters:
+        argv.append("--darkmap-when-dark-matters")
 
     if validate:
         argv.append("--validate")
@@ -172,7 +245,7 @@ def run_estimate(argv: List[str]) -> None:
         Arguments from build_estimate_argv.
     """
     # Imported here because the package loads jax, which is slow.
-    from aind_flatfield_correction.core.basicpy.estimate import main
+    from aind_flatfield_correction.core.basicpy.cli import main
 
     try:
         main(argv)
@@ -259,5 +332,43 @@ def write_flat(
         Path(results_folder).joinpath(f"estimated_flat_laser_{channel_name}_side_{side}.tif")
     )
     tif.imwrite(output_path, flatfield)
+
+    return output_path
+
+
+def write_dark(
+    darkfield_path: PathLike,
+    channel_name: str,
+    side: str,
+    results_folder: PathLike,
+) -> str:
+    """
+    Writes the darkfield tif of one laser side of one channel: the
+    darkfield the package subtracted to estimate the flatfield. It is
+    the microscope darkfield, or the one rebuilt from the darkest tiles
+    when the darkfield matters and the rebuilt one passed its checks.
+    The flatfield is valid only with this darkfield.
+
+    Parameters
+    ----------
+    darkfield_path: PathLike
+        Path to the full-resolution darkfield (.npy) from the package.
+    channel_name: str
+        Channel name used in the file name.
+    side: str
+        Laser side, as in laser_tiles.json.
+    results_folder: PathLike
+        Folder where the tif file is written.
+
+    Returns
+    -------
+    str
+        Path of the written file.
+    """
+    darkfield = np.load(darkfield_path).astype(np.float32)
+    output_path = str(
+        Path(results_folder).joinpath(f"estimated_dark_laser_{channel_name}_side_{side}.tif")
+    )
+    tif.imwrite(output_path, darkfield)
 
     return output_path

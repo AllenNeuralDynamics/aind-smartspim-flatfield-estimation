@@ -2,7 +2,7 @@
 Module init file
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __authors__ = ["Camilo Laiton"]
 __author_emails__ = ["camilo.laiton@alleninstitute.org"]
 __license__ = "MIT"

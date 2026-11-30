@@ -25,6 +25,9 @@ derivatives/DarkMaster_cropped.tif ┤
         - search for smoothness_flatfield (mandatory)
         - plausibility check, flatfield scaled (99.9th percentile = 1), validation figures
                                    │
+        both sides done: the sides' flats get one shared left-to-right (column) profile
+        (geometric mean of the sides'), each keeps its own top-to-bottom shape
+                                   │
                                    ▼
         flatfield_/darkfield_<channel>_side_<side>_level0.npy + flatfield_<channel>_side_<side>.json
                                    │
@@ -32,6 +35,8 @@ derivatives/DarkMaster_cropped.tif ┤
           ▼                        ▼                        ▼
  estimated_flat_laser_…tif  estimated_dark_laser_…tif  metadata/processing.json
 ```
+
+**Why one flat per side, with a shared column profile.** SmartSPIM has one camera and one detection objective, but each tile is lit by one of two light sheets (side 0 or side 1), each with its own cylindrical lenses and tunable lens. The sheet's profile across its height differs between the two arms, so the top-to-bottom shape of the illumination differs by side: neighbouring raw tiles disagree in their top/bottom overlaps by 14% on one side and 25% on the other (SmartSPIM_758435, 639 nm). Along the sheet's propagation, left to right, the swept focus keeps the illumination even and the camera vignetting is shared, so the true left-to-right profile is the same for both sides (raw left/right overlaps agree within 2-5%). A flat fitted on one side's 14 tiles cannot separate that profile from the tissue layout of those tiles: side 0 tiles see background on their left and tissue on their right, side 1 tiles the mirror image. Each side's flat then learns an opposite left-to-right slope (up to 1.5x across the tile), which the correction turns into 10-35% seams between neighbouring tiles. Because the layouts are mirrored, the geometric mean of the two sides' column profiles cancels the slope; `estimation.share_column_profile` gives each side that shared column profile and keeps its own row profile and 2-D detail (`--no-share-column-profile` keeps the per-side flats). The production capsule (v0.0.x) avoided the seams differently: it fitted one flat on all tiles and wrote it for both sides, which also averaged away the real top-to-bottom difference.
 
 The flatfield is scaled so that its 99.9th percentile, not its mean, is 1: dividing by it brightens the dim edges of the tile and leaves the bright centre unchanged. When the package rebuilds the darkfield from the darkest tiles, `estimated_dark_laser_…tif` is that darkfield instead of `DarkMaster_cropped.tif`, and the destripe capsule must subtract it when it applies the flatfield. The `processing.json` notes and a warning say when this happened, when the darkfield mattered but the rebuilt one failed its checks (the microscope darkfield is then kept), when planes with concentrated signal were dropped, and when the flatfield could not be scaled. `processing.json` keeps a summary of the darkfield decision; the full record is in the package sidecar (`sidecar_path`).
 
@@ -126,7 +131,7 @@ results/
 ├── estimated_dark_laser_<channel>_side_<side>.tif  # darkfield the flatfield was estimated with
 ├── laser_tiles.json                              # tile-to-side mapping
 ├── flatfield_estimation/<channel>/side_<side>/     # package products
-│   ├── flatfield_<channel>_side_<side>.npy / _level0.npy
+│   ├── flatfield_<channel>_side_<side>.npy / _level0.npy  # the package's per-side flat, before the shared column profile
 │   ├── darkfield_<channel>_side_<side>.npy / _level0.npy
 │   ├── darkfield_<channel>_side_<side>_failed.npy / _failed_level0.npy  # only when a darkfield was rebuilt: the one set aside
 │   ├── flatfield_<channel>_side_<side>.json       # parameters, checks, plane filter, darkmap, scaling, search report, guard verdict, provenance
@@ -170,8 +175,9 @@ These are inputs of `run_capsule.py` (`python run_capsule.py --pyramid-level 3`)
 | `--drop-concentrated-planes` / `--no-drop-concentrated-planes` | on | Drop the bright planes with one dominant bright region, only when the pre-fit check finds concentrated signal |
 | `--darkmap-when-dark-matters` / `--no-darkmap-when-dark-matters` | on | Rebuild the darkfield from the darkest tiles when the pre-fit check finds that the darkfield matters; it is used only if it passes its own checks |
 | `--darkmap-n-tiles` | `12` | Number of darkest tiles the darkfield is rebuilt from |
+| `--share-column-profile` / `--no-share-column-profile` | on | Give both laser sides' flats the geometric mean of their left-to-right profiles, keeping each side's top-to-bottom shape (capsule-side, not passed to the package) |
 
-The last five are grouped in `estimation.CorrectionOptions`. They, `--method fit` and `--upsample` (the capsule reads the full-resolution flatfield and darkfield) are always passed explicitly, so a change of a package default does not change the capsule.
+The last six are grouped in `estimation.CorrectionOptions`; the first five go to the package. They, `--method fit` and `--upsample` (the capsule reads the full-resolution flatfield and darkfield) are always passed explicitly, so a change of a package default does not change the capsule.
 
 `TILE_PATTERN` in `estimation.py` (`\.zarr$`) is only the default that selects every zarr when no side pattern is given.
 
@@ -202,6 +208,11 @@ Reads the package sidecar and returns the plausibility verdict and the search ve
 write_flat(flatfield_path, channel_name, side, results_folder)
 ```
 Writes `estimated_flat_laser_<channel>_side_<side>.tif` (float32) for one channel and laser side.
+
+```python
+share_column_profile(flats, scale_percentile=None)
+```
+Gives the flats of all laser sides the same column profile, the geometric mean of the sides' (`flat_s / c_s(x) * shared(x)`), then maps `scale_percentile` (or the mean) to 1 again. Returns the new flats and a report (column ranges before and after).
 
 ```python
 write_dark(darkfield_path, channel_name, side, results_folder)

@@ -106,6 +106,8 @@ class TestCorrectionOptions(unittest.TestCase):
         self.assertIn("--drop-concentrated-planes", argv)
         self.assertIn("--darkmap-when-dark-matters", argv)
         self.assertEqual(argv[argv.index("--darkmap-n-tiles") + 1], "12")
+        # Capsule-side: never reaches the package.
+        self.assertFalse(any("column" in flag for flag in argv))
 
     def test_options_can_be_turned_off(self):
         """Tests the arguments with every option off"""
@@ -381,6 +383,100 @@ class TestReportCorrections(unittest.TestCase):
         self.assertEqual(
             self.report(plane_filter={"enabled": True, "applied": False}).planes_dropped, 0
         )
+
+
+def synthetic_side_flats(height=160, width=200, bias=0.6):
+    """
+    Flats of two laser sides with the same true column profile, their own
+    row profiles, and a mirrored tissue-layout slope in each.
+
+    Returns the two flats, the true column profile and the true row profiles.
+    """
+    x = np.linspace(-1, 1, width)
+    y = np.linspace(-1, 1, height)
+    columns = 1 - 0.1 * x**2
+    rows = {"0": 1 - 0.2 * y**2, "1": 1 - 0.4 * (y - 0.1) ** 2}
+    slope = {"0": np.exp(bias * x / 2), "1": np.exp(-bias * x / 2)}
+    flats = {s: rows[s][:, None] * columns[None, :] * slope[s][None, :] for s in "01"}
+    return flats, columns, rows
+
+
+class TestShareColumnProfile(unittest.TestCase):
+    """Tests for the shared left-to-right profile of the laser sides"""
+
+    def normalized(self, profile):
+        """Profile divided by its mean"""
+        return profile / profile.mean()
+
+    def test_the_mirrored_layout_slope_cancels(self):
+        """Tests that every side gets the true column profile back"""
+        flats, columns, _ = synthetic_side_flats()
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        for side in "01":
+            np.testing.assert_allclose(
+                self.normalized(shared[side].mean(axis=0)), self.normalized(columns), rtol=1e-5
+            )
+
+    def test_each_side_keeps_its_row_profile(self):
+        """Tests that the top-to-bottom shape of each side is unchanged"""
+        flats, _, rows = synthetic_side_flats()
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        for side in "01":
+            np.testing.assert_allclose(
+                self.normalized(shared[side].mean(axis=1)), self.normalized(rows[side]), rtol=1e-5
+            )
+
+    def test_the_two_dimensional_detail_is_kept(self):
+        """Tests that only a function of the column multiplies each flat"""
+        flats, _, _ = synthetic_side_flats()
+        flats["0"][40:50, 60:70] *= 1.2
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        ratio = shared["0"] / flats["0"]
+        np.testing.assert_allclose(ratio.std(axis=0), 0, atol=1e-6)
+
+    def test_normalization(self):
+        """Tests the percentile and the mean normalizations"""
+        flats, _, _ = synthetic_side_flats()
+
+        by_percentile, report = estimation.share_column_profile(flats, scale_percentile=99.9)
+        by_mean, _ = estimation.share_column_profile(flats)
+
+        for side in "01":
+            self.assertAlmostEqual(float(np.percentile(by_percentile[side], 99.9)), 1.0, places=5)
+            self.assertAlmostEqual(float(by_mean[side].mean()), 1.0, places=5)
+            self.assertEqual(by_percentile[side].dtype, np.float32)
+        self.assertEqual(report["normalization"], "percentile 99.9 = 1")
+
+    def test_report(self):
+        """Tests that the report shows the slope removed"""
+        flats, _, _ = synthetic_side_flats()
+
+        _, report = estimation.share_column_profile(flats)
+
+        self.assertTrue(report["applied"])
+        self.assertEqual(report["sides"], ["0", "1"])
+        for side in "01":
+            self.assertGreater(report["column_range_before"][side], report["shared_column_range"])
+
+    def test_invalid_inputs_raise(self):
+        """Tests one side, different shapes and non-positive flats"""
+        flats, _, _ = synthetic_side_flats()
+        cases = [
+            {"0": flats["0"]},
+            {"0": flats["0"], "1": flats["1"][:, :-1]},
+            {"0": flats["0"], "1": flats["1"] * 0},
+            {"0": flats["0"], "1": np.where(flats["1"] > 0.9, np.nan, flats["1"])},
+        ]
+        for case in cases:
+            with self.subTest(sides=sorted(case)):
+                with self.assertRaises(ValueError):
+                    estimation.share_column_profile(case)
 
 
 class TestBuildTilePattern(unittest.TestCase):

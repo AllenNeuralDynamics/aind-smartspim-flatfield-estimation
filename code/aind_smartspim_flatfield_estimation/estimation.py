@@ -9,7 +9,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import tifffile as tif
@@ -62,6 +62,12 @@ class CorrectionOptions:
     darkmap_n_tiles: int
         Number of darkest tiles the darkfield is rebuilt from.
         Default: 12, the package default.
+    share_column_profile: bool
+        Capsule-side, not passed to the package. True to give the flats of
+        all laser sides of a channel the same left-to-right (column)
+        profile, the geometric mean of the sides' profiles, while each side
+        keeps its own top-to-bottom shape. See share_column_profile.
+        Default: True
     """
 
     scale_flatfield: bool = True
@@ -69,6 +75,7 @@ class CorrectionOptions:
     drop_concentrated_planes: bool = True
     darkmap_when_dark_matters: bool = True
     darkmap_n_tiles: int = 12
+    share_column_profile: bool = True
 
 
 @dataclass
@@ -301,6 +308,131 @@ def read_estimation_report(sidecar_path: PathLike) -> EstimationReport:
     )
 
 
+def share_column_profile(
+    flats: Dict[str, np.ndarray], scale_percentile: Optional[float] = None
+) -> Tuple[Dict[str, np.ndarray], dict]:
+    """
+    Gives the flats of all laser sides the same left-to-right profile.
+
+    SmartSPIM lights each tile from one side. The two light sheets have
+    their own optics, so the top-to-bottom shape of the illumination
+    differs between the sides, and each side gets its own flatfield. Left
+    to right, along the propagation of the sheet, the illumination is even
+    and the camera vignetting is shared, so the true column profile is the
+    same for both sides. A flat fitted on one side's tiles cannot tell that
+    profile from the layout of the tissue in those tiles: the tiles of the
+    left side see background on their left and tissue on their right, the
+    tiles of the right side the mirror image. That layout becomes a
+    left-to-right slope in each side's flat, of opposite sign, which the
+    correction turns into seams between neighbouring tiles.
+
+    Each side's column profile (mean over rows, divided by the mean) is
+    replaced by the geometric mean of the sides' column profiles, in which
+    the mirrored layouts cancel:
+
+        shared(x) = exp(mean_s log c_s(x))
+        flat'_s(y, x) = flat_s(y, x) / c_s(x) * shared(x)
+
+    so every side keeps its top-to-bottom shape and its 2-D detail. Each
+    result is then normalized again, its scale_percentile mapped to 1 (as
+    the package's scaling) or its mean to 1.
+
+    Parameters
+    ----------
+    flats: Dict[str, np.ndarray]
+        Full-resolution flatfield of each laser side, shape (height, width),
+        all the same shape.
+    scale_percentile: Optional[float]
+        Percentile mapped to 1 after the change, or None to normalize to a
+        mean of 1. Default: None
+
+    Raises
+    ------
+    ValueError:
+        With fewer than two sides, flats of different shapes, or a flat
+        that is not finite and positive.
+
+    Returns
+    -------
+    Tuple[Dict[str, np.ndarray], dict]
+        The new flat of each side (float32, same shape), and a report: the
+        left-to-right range (max / min) of each side's column profile
+        before, of the shared profile, and the normalization.
+    """
+    if len(flats) < 2:
+        raise ValueError("Sharing the column profile needs the flats of at least two sides.")
+
+    arrays = {side: np.asarray(flat, dtype=np.float64) for side, flat in flats.items()}
+    shapes = {flat.shape for flat in arrays.values()}
+    if len(shapes) != 1 or len(next(iter(shapes))) != 2:
+        raise ValueError(f"The flats must be 2-D with the same shape, got {shapes}.")
+    for side, flat in arrays.items():
+        if not np.all(np.isfinite(flat)) or flat.min() <= 0:
+            raise ValueError(f"The flat of side {side} is not finite and positive.")
+
+    profiles = {side: flat.mean(axis=0) / flat.mean() for side, flat in arrays.items()}
+    shared = np.exp(np.mean([np.log(profile) for profile in profiles.values()], axis=0))
+
+    shared_flats, scales = {}, {}
+    for side, flat in arrays.items():
+        combined = flat / profiles[side][None, :] * shared[None, :]
+        scale = (
+            float(np.percentile(combined, scale_percentile))
+            if scale_percentile is not None
+            else float(combined.mean())
+        )
+        shared_flats[side] = (combined / scale).astype(np.float32)
+        scales[side] = scale
+
+    report = {
+        "applied": True,
+        "method": "column profile = geometric mean of the sides' column profiles",
+        "sides": sorted(arrays),
+        "column_range_before": {
+            side: float(profile.max() / profile.min()) for side, profile in profiles.items()
+        },
+        "shared_column_range": float(shared.max() / shared.min()),
+        "normalization": (
+            f"percentile {scale_percentile:g} = 1" if scale_percentile is not None else "mean = 1"
+        ),
+        "scale": scales,
+    }
+    return shared_flats, report
+
+
+def write_flat_array(
+    flatfield: np.ndarray,
+    channel_name: str,
+    side: str,
+    results_folder: PathLike,
+) -> str:
+    """
+    Writes a flatfield array as the tif of one laser side of one channel.
+
+    Parameters
+    ----------
+    flatfield: np.ndarray
+        Full-resolution flatfield, shape (height, width).
+    channel_name: str
+        Channel name used in the file name.
+    side: str
+        Laser side, as in laser_tiles.json.
+    results_folder: PathLike
+        Folder where the tif file is written.
+
+    Returns
+    -------
+    str
+        Path of the written file.
+    """
+    output_path = str(
+        Path(results_folder).joinpath(f"estimated_flat_laser_{channel_name}_side_{side}.tif")
+    )
+    tif.imwrite(output_path, np.asarray(flatfield, dtype=np.float32))
+
+    return output_path
+
+
 def write_flat(
     flatfield_path: PathLike,
     channel_name: str,
@@ -327,13 +459,7 @@ def write_flat(
     str
         Path of the written file.
     """
-    flatfield = np.load(flatfield_path).astype(np.float32)
-    output_path = str(
-        Path(results_folder).joinpath(f"estimated_flat_laser_{channel_name}_side_{side}.tif")
-    )
-    tif.imwrite(output_path, flatfield)
-
-    return output_path
+    return write_flat_array(np.load(flatfield_path), channel_name, side, results_folder)
 
 
 def write_dark(

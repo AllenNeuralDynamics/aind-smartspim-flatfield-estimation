@@ -57,9 +57,13 @@ class FakePackage:
             raise RuntimeError("solver failed")
 
         output_folder.mkdir(parents=True, exist_ok=True)
+        # Opposite left-to-right slopes per side, like a tissue-layout bias.
+        side_number = int(output_name.rsplit("_side_", 1)[1])
+        slope = np.linspace(0.8, 1.2, 4) if side_number == 0 else np.linspace(1.2, 0.8, 4)
+        rows = np.linspace(0.9, 1.1, 6) if side_number == 0 else np.linspace(0.7, 1.0, 6)
         np.save(
             output_folder.joinpath(f"flatfield_{output_name}_level0.npy"),
-            np.full((6, 4), 1.0, dtype=np.float32),
+            (rows[:, None] * slope[None, :]).astype(np.float32),
         )
         # Side-dependent, to tell the darkfields of the sides apart.
         side = int(output_name.rsplit("_side_", 1)[1])
@@ -515,6 +519,68 @@ class TestPerSide(TestRunEstimation):
 
         self.assertNotIn("NOT SCALED", self.data_processes()[0]["notes"])
 
+    def flat_tif(self, side):
+        """Reads the flatfield tif of channel ch_a"""
+        return tif.imread(self.results / f"estimated_flat_laser_ch_a_side_{side}.tif")
+
+    def package_flat(self, side):
+        """Reads the package's full-resolution flatfield of channel ch_a"""
+        return np.load(
+            self.results
+            / "flatfield_estimation"
+            / "ch_a"
+            / f"side_{side}"
+            / f"flatfield_ch_a_side_{side}_level0.npy"
+        )
+
+    def test_both_sides_share_the_column_profile(self):
+        """Tests that the opposite slopes cancel and each side keeps its rows"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        self.run_with(FakePackage())
+
+        columns = {s: self.flat_tif(s).mean(axis=0) / self.flat_tif(s).mean() for s in "01"}
+        np.testing.assert_allclose(columns["0"], columns["1"], rtol=1e-5)
+        for side in "01":
+            rows = self.flat_tif(side).mean(axis=1)
+            expected = self.package_flat(side).mean(axis=1)
+            np.testing.assert_allclose(rows / rows.mean(), expected / expected.mean(), rtol=1e-5)
+            self.assertAlmostEqual(float(np.percentile(self.flat_tif(side), 99.9)), 1.0, places=5)
+        for process in self.data_processes():
+            record = process["output_parameters"]["column_profile"]
+            self.assertTrue(record["applied"])
+            self.assertEqual(record["sides"], ["0", "1"])
+            self.assertIn("Column profile shared", process["notes"])
+
+    def test_sharing_can_be_turned_off(self):
+        """Tests that --no-share-column-profile keeps the package flats"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        with patch.object(estimation, "run_estimate", FakePackage()):
+            run_capsule.run_estimation(
+                self.data,
+                self.results,
+                options=estimation.CorrectionOptions(share_column_profile=False),
+            )
+
+        for side in "01":
+            np.testing.assert_allclose(self.flat_tif(side), self.package_flat(side))
+        for process in self.data_processes():
+            self.assertFalse(process["output_parameters"]["column_profile"]["applied"])
+
+    def test_one_side_keeps_its_flat(self):
+        """Tests a dataset with tiles in one laser side only"""
+        self.add_channel("ch_a")
+
+        self.run_with(FakePackage())
+
+        np.testing.assert_allclose(self.flat_tif("0"), self.package_flat("0"))
+        record = self.data_processes()[0]["output_parameters"]["column_profile"]
+        self.assertFalse(record["applied"])
+        self.assertIn("one laser side", record["reason"])
+
     def test_two_channels_two_sides_call_the_package_four_times(self):
         """Tests the channel by side loop"""
         self.use_two_sides()
@@ -581,6 +647,8 @@ class TestParseArgs(unittest.TestCase):
         self.assertTrue(args.drop_concentrated_planes)
         self.assertTrue(args.darkmap_when_dark_matters)
         self.assertEqual(args.darkmap_n_tiles, 12)
+        self.assertTrue(args.share_column_profile)
+        self.assertFalse(run_capsule.parse_args(["--no-share-column-profile"]).share_column_profile)
 
     def test_correction_options_can_be_turned_off(self):
         """Tests the --no- forms and custom values"""
@@ -663,6 +731,7 @@ class TestMain(unittest.TestCase):
             run_capsule.main(["--no-darkmap-when-dark-matters", "--darkmap-n-tiles", "5"])
 
         options = mock_run.call_args.kwargs["options"]
+        self.assertTrue(options.share_column_profile)
         self.assertFalse(options.darkmap_when_dark_matters)
         self.assertEqual(options.darkmap_n_tiles, 5)
         self.assertTrue(options.scale_flatfield)

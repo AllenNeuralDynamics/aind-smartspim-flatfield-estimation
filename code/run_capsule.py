@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+import numpy as np
 from aind_data_schema.components.identifiers import Code
 from aind_data_schema.core.processing import DataProcess, ProcessName, ProcessStage
 from aind_flatfield_correction.core.basicpy.config import get_cpu_limit
@@ -112,6 +113,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=defaults.darkmap_when_dark_matters,
         help="Rebuild the darkfield from the darkest tiles when the pre-fit check finds "
         "that the darkfield matters, and use it if it passes its checks. Default: on",
+    )
+    parser.add_argument(
+        "--share-column-profile",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.share_column_profile,
+        help="Give the flats of both laser sides of a channel the same left-to-right "
+        "profile (geometric mean of the sides'), keeping each side's top-to-bottom "
+        "shape. Removes the tissue-layout slope a one-side fit learns. Default: on",
     )
     parser.add_argument(
         "--darkmap-n-tiles",
@@ -248,6 +257,84 @@ def summarize_darkmap(darkmap: Optional[dict]) -> Optional[dict]:
         summary["warnings"] = (darkmap["report"] or {}).get("warnings", [])
 
     return summary
+
+
+def update_output_parameters(data_process: DataProcess, **values) -> None:
+    """
+    Adds or replaces keys of a processing record's output_parameters.
+
+    Parameters
+    -----------
+    data_process: DataProcess
+        Processing record to update.
+
+    values:
+        Keys and values to set.
+    """
+    parameters = data_process.output_parameters
+    current = parameters.model_dump() if hasattr(parameters, "model_dump") else dict(parameters)
+    data_process.output_parameters = {**current, **values}
+
+
+def share_channel_column_profile(
+    channel_sides: List[Tuple[str, DataProcess, estimation.EstimationReport, Path]],
+    channel_name: str,
+    results_folder: Path,
+    options: estimation.CorrectionOptions,
+) -> None:
+    """
+    Gives the flats of all laser sides of one channel the same column
+    (left-to-right) profile and rewrites their tifs.
+
+    The per-side tifs written by estimate_channel_side are replaced by
+    the result of estimation.share_column_profile; the package's per-side
+    flatfields stay in the estimation folders. The decision is recorded
+    in each side's processing record (output_parameters column_profile).
+
+    Parameters
+    -----------
+    channel_sides: List[Tuple[str, DataProcess, EstimationReport, Path]]
+        Side, processing record, package report and full-resolution
+        flatfield (.npy) of each finished side of the channel.
+
+    channel_name: str
+        Channel name used in the file names.
+
+    results_folder: Path
+        Capsule results folder.
+
+    options: CorrectionOptions
+        share_column_profile turns the step on; scale_percentile is the
+        percentile mapped to 1 again when the package scaled the flats.
+    """
+    if not options.share_column_profile:
+        record = {"applied": False, "reason": "--no-share-column-profile"}
+    elif len(channel_sides) < 2:
+        record = {"applied": False, "reason": "only one laser side has tiles"}
+    else:
+        record = None
+
+    if record is not None:
+        for _, data_process, _, _ in channel_sides:
+            update_output_parameters(data_process, column_profile=record)
+        return
+
+    scaled = all(report.flatfield_scaled for _, _, report, _ in channel_sides)
+    flats = {side: np.load(path) for side, _, _, path in channel_sides}
+    shared, report = estimation.share_column_profile(
+        flats, scale_percentile=options.scale_percentile if scaled else None
+    )
+    for side, data_process, _, _ in channel_sides:
+        output_flat = estimation.write_flat_array(shared[side], channel_name, side, results_folder)
+        update_output_parameters(data_process, flatfield_paths=[output_flat], column_profile=report)
+        data_process.notes = (data_process.notes or "") + (
+            f". Column profile shared across sides {report['sides']} (left-to-right range "
+            f"{report['column_range_before'][side]:.2f} -> {report['shared_column_range']:.2f})"
+        )
+    logger.info(
+        f"Shared the column profile of channel {channel_name} across sides {report['sides']}",
+        extra={"channel": channel_name, "column_profile": report},
+    )
 
 
 def estimate_channel_side(
@@ -529,6 +616,8 @@ def run_estimation(
 
     try:
         for channel_config_path in channel_config_paths:
+            channel_name, _ = get_channel(channel_config_path)
+            channel_sides = []
             for side, tile_ids in sorted(laser_sides.items()):
                 if not tile_ids:
                     logger.warning(f"Laser side {side} has no tiles, skipping its flatfield")
@@ -546,9 +635,24 @@ def run_estimation(
                     options=options,
                 )
                 data_processes.append(data_process)
+                channel_sides.append(
+                    (
+                        side,
+                        data_process,
+                        report,
+                        results_folder.joinpath(
+                            "flatfield_estimation",
+                            channel_name,
+                            f"side_{side}",
+                            f"flatfield_{label}_level0.npy",
+                        ),
+                    )
+                )
 
                 if report.search_skipped:
                     search_skipped[label] = report.search_reason
+
+            share_channel_column_profile(channel_sides, channel_name, results_folder, options)
     finally:
         # Keeps the provenance of the flatfields that finished
         if data_processes:
@@ -586,6 +690,7 @@ def main(argv: Optional[List[str]] = None):
         drop_concentrated_planes=args.drop_concentrated_planes,
         darkmap_when_dark_matters=args.darkmap_when_dark_matters,
         darkmap_n_tiles=args.darkmap_n_tiles,
+        share_column_profile=args.share_column_profile,
     )
 
     setup_logging(

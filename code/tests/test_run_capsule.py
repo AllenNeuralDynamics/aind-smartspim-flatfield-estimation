@@ -30,6 +30,9 @@ def make_sidecar(suspicious=False, reasons=None, search_reason=None, chose_basel
         "basic_config": {"fitting_mode": "ladmap"},
         "flatfield_stats": {"std": 0.1},
         "pyramid_level": 2,
+        "scaling": {"applied": True, "scale": 1.2},
+        "plane_filter": {"enabled": True, "applied": False},
+        "darkmap": {"enabled": True, "applied": False},
     }
 
 
@@ -54,9 +57,19 @@ class FakePackage:
             raise RuntimeError("solver failed")
 
         output_folder.mkdir(parents=True, exist_ok=True)
+        # Opposite left-to-right slopes per side, like a tissue-layout bias.
+        side_number = int(output_name.rsplit("_side_", 1)[1])
+        slope = np.linspace(0.8, 1.2, 4) if side_number == 0 else np.linspace(1.2, 0.8, 4)
+        rows = np.linspace(0.9, 1.1, 6) if side_number == 0 else np.linspace(0.7, 1.0, 6)
         np.save(
             output_folder.joinpath(f"flatfield_{output_name}_level0.npy"),
-            np.full((6, 4), 1.0, dtype=np.float32),
+            (rows[:, None] * slope[None, :]).astype(np.float32),
+        )
+        # Side-dependent, to tell the darkfields of the sides apart.
+        side = int(output_name.rsplit("_side_", 1)[1])
+        np.save(
+            output_folder.joinpath(f"darkfield_{output_name}_level0.npy"),
+            np.full((6, 4), 90.0 + side, dtype=np.float32),
         )
         sidecar = self.sidecars.get(output_name) or self.sidecars.get(channel) or make_sidecar()
         output_folder.joinpath(f"flatfield_{output_name}.json").write_text(json.dumps(sidecar))
@@ -102,6 +115,8 @@ class TestRunEstimation(unittest.TestCase):
         """Checks the files that the destripe capsule needs"""
         flats = list(self.results.glob(f"estimated_flat_laser_{channel}*.tif"))
         self.assertEqual([p.name for p in flats], [f"estimated_flat_laser_{channel}_side_0.tif"])
+        darks = list(self.results.glob(f"estimated_dark_laser_{channel}*.tif"))
+        self.assertEqual([p.name for p in darks], [f"estimated_dark_laser_{channel}_side_0.tif"])
         self.assertTrue(self.results.joinpath("laser_tiles.json").exists())
         self.assertTrue(self.results.joinpath("metadata", "processing.json").exists())
 
@@ -130,6 +145,9 @@ class TestRunEstimation(unittest.TestCase):
 
         self.assert_outputs_written("ch_a")
         self.assertEqual(len(self.data_processes()), 1)
+        self.assertEqual(
+            self.data_processes()[0]["notes"], "Flatfield estimation for channel ch_a, side 0"
+        )
 
     def test_two_channels_call_the_package_twice(self):
         """Tests the package gets one folder per channel"""
@@ -361,6 +379,208 @@ class TestPerSide(TestRunEstimation):
         self.assertEqual(len(fake.calls), 1)
         self.assertFalse(self.results.joinpath("estimated_flat_laser_ch_a_side_1.tif").exists())
 
+    def test_both_sides_get_their_own_dark(self):
+        """Tests one darkfield tif per side, from the package darkfield of that side"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        self.run_with(FakePackage())
+
+        names = sorted(p.name for p in self.results.glob("estimated_dark_laser_*.tif"))
+        self.assertEqual(
+            names,
+            ["estimated_dark_laser_ch_a_side_0.tif", "estimated_dark_laser_ch_a_side_1.tif"],
+        )
+        for side in (0, 1):
+            written = tif.imread(self.results / f"estimated_dark_laser_ch_a_side_{side}.tif")
+            np.testing.assert_allclose(written, np.full((6, 4), 90.0 + side))
+        outputs = [process["output_parameters"] for process in self.data_processes()]
+        self.assertEqual(
+            [Path(o["darkfield_paths"][0]).name for o in outputs],
+            ["estimated_dark_laser_ch_a_side_0.tif", "estimated_dark_laser_ch_a_side_1.tif"],
+        )
+
+    def test_correction_options_reach_the_package_per_side(self):
+        """Tests that every side gets the same options"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+        fake = FakePackage()
+        options = estimation.CorrectionOptions(
+            scale_percentile=99.5, drop_concentrated_planes=False, darkmap_n_tiles=6
+        )
+
+        with patch.object(estimation, "run_estimate", fake):
+            run_capsule.run_estimation(self.data, self.results, options=options)
+
+        self.assertEqual(len(fake.calls), 2)
+        for argv in fake.calls:
+            self.assertIn("--scale-flatfield", argv)
+            self.assertEqual(argv[argv.index("--scale-percentile") + 1], "99.5")
+            self.assertNotIn("--drop-concentrated-planes", argv)
+            self.assertIn("--darkmap-when-dark-matters", argv)
+            self.assertEqual(argv[argv.index("--darkmap-n-tiles") + 1], "6")
+        recorded = self.data_processes()[0]["output_parameters"]["correction_options"]
+        self.assertEqual(recorded["scale_percentile"], 99.5)
+        self.assertFalse(recorded["drop_concentrated_planes"])
+
+    def test_default_correction_options_are_on(self):
+        """Tests that the capsule turns on scaling, plane filter and darkfield rebuild"""
+        self.add_channel("ch_a")
+        fake = FakePackage()
+
+        self.run_with(fake)
+
+        argv = fake.calls[0]
+        self.assertIn("--scale-flatfield", argv)
+        self.assertIn("--drop-concentrated-planes", argv)
+        self.assertIn("--darkmap-when-dark-matters", argv)
+
+    def test_rebuilt_darkfield_is_flagged(self):
+        """Tests the note and warning when the package used a rebuilt darkfield"""
+        self.add_channel("ch_a")
+        sidecar = {
+            **make_sidecar(),
+            "darkmap": {
+                "enabled": True,
+                "applied": True,
+                "passed": True,
+                "checks_before": {"dark_matters": True},
+                "report": {"warnings": [], "darkest_plane_per_tile": {"1_2": 90.1}},
+                "used": {"source": "darkmap"},
+            },
+            "plane_filter": {"enabled": True, "applied": True, "n_dropped": 8},
+            "scaling": {"applied": True, "scale": 1.3},
+            "checks": {"dark_matters": True},
+        }
+
+        with self.assertLogs(run_capsule.logger, level="WARNING") as logs:
+            self.run_with(FakePackage({"ch_a": sidecar}))
+
+        self.assertTrue(any("Darkfield rebuilt" in line for line in logs.output))
+        process = self.data_processes()[0]
+        self.assertIn("DARKFIELD REBUILT FROM THE DARKEST TILES", process["notes"])
+        self.assertIn("estimated_dark_laser_ch_a_side_0.tif", process["notes"])
+        self.assertIn("8 PLANES WITH CONCENTRATED SIGNAL DROPPED", process["notes"])
+        outputs = process["output_parameters"]
+        self.assertTrue(outputs["darkmap"]["applied"])
+        self.assertEqual(outputs["darkmap"]["used"], {"source": "darkmap"})
+        self.assertEqual(outputs["darkmap"]["warnings"], [])
+        self.assertNotIn("checks_before", outputs["darkmap"])
+        self.assertNotIn("report", outputs["darkmap"])
+        self.assertTrue(outputs["sidecar_path"].endswith("flatfield_ch_a_side_0.json"))
+        self.assertEqual(outputs["plane_filter"]["n_dropped"], 8)
+        self.assertEqual(outputs["scaling"]["scale"], 1.3)
+        self.assertTrue(outputs["checks"]["dark_matters"])
+
+    def test_darkmap_that_failed_is_flagged_but_not_as_used(self):
+        """Tests the note and warning when the darkfield matters but the rebuild failed"""
+        self.add_channel("ch_a")
+        reason = "the darkfield rebuilt from the darkest tiles failed its checks: light"
+        sidecar = {
+            **make_sidecar(),
+            "darkmap": {"applied": False, "passed": False, "reason": reason},
+        }
+
+        with self.assertLogs(run_capsule.logger, level="WARNING") as logs:
+            self.run_with(FakePackage({"ch_a": sidecar}))
+
+        self.assertTrue(any("failed its checks" in line for line in logs.output))
+        process = self.data_processes()[0]
+        self.assertNotIn("DARKFIELD REBUILT FROM", process["notes"])
+        self.assertIn("REBUILT ONE FAILED ITS CHECKS", process["notes"])
+        self.assertIn(reason, process["notes"])
+        self.assertFalse(process["output_parameters"]["darkmap"]["passed"])
+
+    def test_flatfield_that_could_not_be_scaled_is_flagged(self):
+        """Tests the note and warning when scaling was asked for but not applied"""
+        self.add_channel("ch_a")
+        sidecar = {
+            **make_sidecar(),
+            "scaling": {"applied": False, "reason": "flatfield min <= 0"},
+        }
+
+        with self.assertLogs(run_capsule.logger, level="WARNING") as logs:
+            self.run_with(FakePackage({"ch_a": sidecar}))
+
+        self.assertTrue(any("not scaled" in line for line in logs.output))
+        self.assertIn("FLATFIELD NOT SCALED: flatfield min <= 0", self.data_processes()[0]["notes"])
+
+    def test_scaling_turned_off_is_not_flagged(self):
+        """Tests that an unscaled flatfield is expected with --no-scale-flatfield"""
+        self.add_channel("ch_a")
+        sidecar = {**make_sidecar(), "scaling": {"applied": False}}
+
+        with patch.object(estimation, "run_estimate", FakePackage({"ch_a": sidecar})):
+            run_capsule.run_estimation(
+                self.data,
+                self.results,
+                options=estimation.CorrectionOptions(scale_flatfield=False),
+            )
+
+        self.assertNotIn("NOT SCALED", self.data_processes()[0]["notes"])
+
+    def flat_tif(self, side):
+        """Reads the flatfield tif of channel ch_a"""
+        return tif.imread(self.results / f"estimated_flat_laser_ch_a_side_{side}.tif")
+
+    def package_flat(self, side):
+        """Reads the package's full-resolution flatfield of channel ch_a"""
+        return np.load(
+            self.results
+            / "flatfield_estimation"
+            / "ch_a"
+            / f"side_{side}"
+            / f"flatfield_ch_a_side_{side}_level0.npy"
+        )
+
+    def test_both_sides_share_the_column_profile(self):
+        """Tests that the opposite slopes cancel and each side keeps its rows"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        self.run_with(FakePackage())
+
+        columns = {s: self.flat_tif(s).mean(axis=0) / self.flat_tif(s).mean() for s in "01"}
+        np.testing.assert_allclose(columns["0"], columns["1"], rtol=1e-5)
+        for side in "01":
+            rows = self.flat_tif(side).mean(axis=1)
+            expected = self.package_flat(side).mean(axis=1)
+            np.testing.assert_allclose(rows / rows.mean(), expected / expected.mean(), rtol=1e-5)
+            self.assertAlmostEqual(float(np.percentile(self.flat_tif(side), 99.9)), 1.0, places=5)
+        for process in self.data_processes():
+            record = process["output_parameters"]["column_profile"]
+            self.assertTrue(record["applied"])
+            self.assertEqual(record["sides"], ["0", "1"])
+            self.assertIn("Column profile shared", process["notes"])
+
+    def test_sharing_can_be_turned_off(self):
+        """Tests that --no-share-column-profile keeps the package flats"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        with patch.object(estimation, "run_estimate", FakePackage()):
+            run_capsule.run_estimation(
+                self.data,
+                self.results,
+                options=estimation.CorrectionOptions(share_column_profile=False),
+            )
+
+        for side in "01":
+            np.testing.assert_allclose(self.flat_tif(side), self.package_flat(side))
+        for process in self.data_processes():
+            self.assertFalse(process["output_parameters"]["column_profile"]["applied"])
+
+    def test_one_side_keeps_its_flat(self):
+        """Tests a dataset with tiles in one laser side only"""
+        self.add_channel("ch_a")
+
+        self.run_with(FakePackage())
+
+        np.testing.assert_allclose(self.flat_tif("0"), self.package_flat("0"))
+        record = self.data_processes()[0]["output_parameters"]["column_profile"]
+        self.assertFalse(record["applied"])
+        self.assertIn("one laser side", record["reason"])
+
     def test_two_channels_two_sides_call_the_package_four_times(self):
         """Tests the channel by side loop"""
         self.use_two_sides()
@@ -422,6 +642,33 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(args.darkfield_relative_path, "derivatives/DarkMaster_cropped.tif")
         self.assertEqual(args.pyramid_level, 2)
         self.assertEqual(args.search_budget_minutes, run_capsule.DEFAULT_SEARCH_BUDGET_MINUTES)
+        self.assertTrue(args.scale_flatfield)
+        self.assertEqual(args.scale_percentile, 99.9)
+        self.assertTrue(args.drop_concentrated_planes)
+        self.assertTrue(args.darkmap_when_dark_matters)
+        self.assertEqual(args.darkmap_n_tiles, 12)
+        self.assertTrue(args.share_column_profile)
+        self.assertFalse(run_capsule.parse_args(["--no-share-column-profile"]).share_column_profile)
+
+    def test_correction_options_can_be_turned_off(self):
+        """Tests the --no- forms and custom values"""
+        args = run_capsule.parse_args(
+            [
+                "--no-scale-flatfield",
+                "--no-drop-concentrated-planes",
+                "--no-darkmap-when-dark-matters",
+                "--scale-percentile",
+                "99",
+                "--darkmap-n-tiles",
+                "4",
+            ]
+        )
+
+        self.assertFalse(args.scale_flatfield)
+        self.assertFalse(args.drop_concentrated_planes)
+        self.assertFalse(args.darkmap_when_dark_matters)
+        self.assertEqual(args.scale_percentile, 99.0)
+        self.assertEqual(args.darkmap_n_tiles, 4)
 
     def test_custom_values(self):
         """Tests that the inputs are parsed"""
@@ -442,7 +689,13 @@ class TestParseArgs(unittest.TestCase):
 
     def test_invalid_values_exit(self):
         """Tests that invalid inputs are rejected before any work"""
-        for bad in (["--pyramid-level", "-1"], ["--search-budget-minutes", "0"]):
+        for bad in (
+            ["--pyramid-level", "-1"],
+            ["--search-budget-minutes", "0"],
+            ["--scale-percentile", "0"],
+            ["--scale-percentile", "100.5"],
+            ["--darkmap-n-tiles", "0"],
+        ):
             with self.subTest(bad=bad):
                 with patch("sys.stderr"), self.assertRaises(SystemExit):
                     run_capsule.parse_args(bad)
@@ -471,6 +724,17 @@ class TestMain(unittest.TestCase):
         ]
         self.assertIn("stage_start", events)
         self.assertIn("stage_complete", events)
+
+    def test_correction_options_reach_the_run(self):
+        """Tests that the parsed options are the ones passed to run_estimation"""
+        with patch.object(run_capsule, "run_estimation") as mock_run:
+            run_capsule.main(["--no-darkmap-when-dark-matters", "--darkmap-n-tiles", "5"])
+
+        options = mock_run.call_args.kwargs["options"]
+        self.assertTrue(options.share_column_profile)
+        self.assertFalse(options.darkmap_when_dark_matters)
+        self.assertEqual(options.darkmap_n_tiles, 5)
+        self.assertTrue(options.scale_flatfield)
 
 
 if __name__ == "__main__":

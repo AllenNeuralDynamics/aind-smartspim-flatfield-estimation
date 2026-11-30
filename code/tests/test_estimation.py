@@ -20,6 +20,9 @@ def make_sidecar(suspicious=False, reasons=None, search_reason=None):
         "guard": {"ok": not suspicious, "reasons": reasons or []},
         "search": {"reason": search_reason, "chose_baseline": False},
         "params": {"smoothness_flatfield": 2.0},
+        "scaling": {"applied": True, "scale": 1.2},
+        "plane_filter": {"enabled": True, "applied": False},
+        "darkmap": {"enabled": True, "applied": False},
     }
 
 
@@ -78,6 +81,90 @@ class TestBuildEstimateArgv(unittest.TestCase):
         self.assertNotIn("--skip-search", self.build(pyramid_level=3))
 
 
+class TestCorrectionOptions(unittest.TestCase):
+    """Tests for the scaling, plane filter and darkfield rebuild arguments"""
+
+    def build(self, **kwargs):
+        """Builds the arguments with fixed values"""
+        return estimation.build_estimate_argv(
+            channel_path="s3://bucket/dataset/Ex_488_Em_525",
+            darkfield_path="/data/derivatives/DarkMaster_cropped.tif",
+            output_folder="/results/flatfield_estimation/Ex_488_Em_525",
+            output_name="Ex_488_Em_525",
+            pyramid_level=2,
+            max_search_minutes=120,
+            **kwargs,
+        )
+
+    def test_every_option_is_passed_explicitly_and_on_by_default(self):
+        """Tests that a change of a package default does not change the capsule"""
+        argv = self.build()
+
+        self.assertIn("--upsample", argv)
+        self.assertIn("--scale-flatfield", argv)
+        self.assertEqual(argv[argv.index("--scale-percentile") + 1], "99.9")
+        self.assertIn("--drop-concentrated-planes", argv)
+        self.assertIn("--darkmap-when-dark-matters", argv)
+        self.assertEqual(argv[argv.index("--darkmap-n-tiles") + 1], "12")
+        # Capsule-side: never reaches the package.
+        self.assertFalse(any("column" in flag for flag in argv))
+
+    def test_options_can_be_turned_off(self):
+        """Tests the arguments with every option off"""
+        argv = self.build(
+            options=estimation.CorrectionOptions(
+                scale_flatfield=False,
+                drop_concentrated_planes=False,
+                darkmap_when_dark_matters=False,
+            )
+        )
+
+        self.assertIn("--no-scale-flatfield", argv)
+        self.assertNotIn("--scale-flatfield", argv)
+        self.assertNotIn("--drop-concentrated-planes", argv)
+        self.assertNotIn("--darkmap-when-dark-matters", argv)
+
+    def test_defaults_are_the_package_defaults(self):
+        """Tests that the percentile and tile count follow the package"""
+        from aind_flatfield_correction.core.basicpy.config import (
+            DARKMAP_N_TILES,
+            FLAT_SCALE_PERCENTILE,
+        )
+
+        defaults = estimation.CorrectionOptions()
+        self.assertEqual(defaults.scale_percentile, FLAT_SCALE_PERCENTILE)
+        self.assertEqual(defaults.darkmap_n_tiles, DARKMAP_N_TILES)
+
+    def test_the_package_parser_accepts_the_arguments(self):
+        """Tests the flag names against the package command line"""
+        from aind_flatfield_correction.core.basicpy.cli import build_parser
+
+        options = estimation.CorrectionOptions(scale_percentile=99.5, darkmap_n_tiles=6)
+        for argv in (
+            self.build(options=options),
+            self.build(
+                options=estimation.CorrectionOptions(
+                    scale_flatfield=False,
+                    drop_concentrated_planes=False,
+                    darkmap_when_dark_matters=False,
+                )
+            ),
+        ):
+            with self.subTest(argv=argv):
+                args = build_parser().parse_args(argv)
+                self.assertEqual(args.method, "fit")
+                self.assertTrue(args.validate)
+                self.assertFalse(args.skip_search)
+                self.assertTrue(args.upsample)
+
+        args = build_parser().parse_args(self.build(options=options))
+        self.assertTrue(args.scale_flatfield)
+        self.assertEqual(args.scale_percentile, 99.5)
+        self.assertTrue(args.drop_concentrated_planes)
+        self.assertTrue(args.darkmap_when_dark_matters)
+        self.assertEqual(args.darkmap_n_tiles, 6)
+
+
 class TestRunEstimate(unittest.TestCase):
     """Tests for the call to the package"""
 
@@ -87,7 +174,7 @@ class TestRunEstimate(unittest.TestCase):
 
         with patch.dict(
             "sys.modules",
-            {"aind_flatfield_correction.core.basicpy.estimate": fake_module},
+            {"aind_flatfield_correction.core.basicpy.cli": fake_module},
         ):
             estimation.run_estimate(["a", "b"])
 
@@ -103,7 +190,7 @@ class TestRunEstimateExit(unittest.TestCase):
         fake_module.main.side_effect = SystemExit(code)
         with patch.dict(
             "sys.modules",
-            {"aind_flatfield_correction.core.basicpy.estimate": fake_module},
+            {"aind_flatfield_correction.core.basicpy.cli": fake_module},
         ):
             estimation.run_estimate(["a"])
 
@@ -224,6 +311,174 @@ class TestWriteSideFlats(unittest.TestCase):
         np.testing.assert_allclose(written, self.flatfield, rtol=1e-6)
 
 
+class TestWriteSideDarks(unittest.TestCase):
+    """Tests for the darkfield tif files"""
+
+    def setUp(self):
+        """Creates a temporary folder and a darkfield"""
+        self.folder = Path(tempfile.mkdtemp(prefix="unittest_"))
+        self.darkfield = np.random.rand(8, 6).astype(np.float64) + 90.0
+        self.darkfield_path = self.folder.joinpath("darkfield_ch_level0.npy")
+        np.save(self.darkfield_path, self.darkfield)
+
+    def tearDown(self):
+        """Removes the temporary folder"""
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def test_file_name_has_channel_and_side(self):
+        """Tests the file name of one side"""
+        path = estimation.write_dark(self.darkfield_path, "Ex_488_Em_525", "1", self.folder)
+
+        self.assertEqual(Path(path).name, "estimated_dark_laser_Ex_488_Em_525_side_1.tif")
+
+    def test_file_is_float32_with_the_same_values(self):
+        """Tests the dtype, shape and values of the written darkfield"""
+        written = tif.imread(estimation.write_dark(self.darkfield_path, "ch", "0", self.folder))
+
+        self.assertEqual(written.dtype, np.float32)
+        np.testing.assert_allclose(written, self.darkfield, rtol=1e-6)
+
+
+class TestReportCorrections(unittest.TestCase):
+    """Tests for the darkfield and plane filter verdicts of the report"""
+
+    def report(self, **sidecar):
+        """Builds a report from a sidecar"""
+        return estimation.EstimationReport(
+            suspicious=False, guard_reasons=[], search_reason=None, params={}, sidecar=sidecar
+        )
+
+    def test_without_the_keys_nothing_was_corrected(self):
+        """Tests a sidecar without darkmap and plane_filter"""
+        report = self.report()
+
+        self.assertFalse(report.darkfield_replaced)
+        self.assertFalse(report.darkfield_rebuild_failed)
+        self.assertFalse(report.flatfield_scaled)
+        self.assertEqual(report.planes_dropped, 0)
+
+    def test_rebuild_failed_only_when_the_darkmap_did_not_pass(self):
+        """Tests that a darkmap not tried, or used, is not a failed rebuild"""
+        self.assertTrue(self.report(darkmap={"passed": False}).darkfield_rebuild_failed)
+        self.assertFalse(self.report(darkmap={"passed": True}).darkfield_rebuild_failed)
+        self.assertFalse(self.report(darkmap={"enabled": True}).darkfield_rebuild_failed)
+
+    def test_flatfield_scaled(self):
+        """Tests the scaling verdict"""
+        self.assertTrue(self.report(scaling={"applied": True}).flatfield_scaled)
+        self.assertFalse(self.report(scaling={"applied": False}).flatfield_scaled)
+
+    def test_darkfield_replaced_only_when_applied(self):
+        """Tests that a darkmap that failed its checks did not replace the darkfield"""
+        self.assertTrue(self.report(darkmap={"applied": True}).darkfield_replaced)
+        self.assertFalse(
+            self.report(darkmap={"applied": False, "passed": False}).darkfield_replaced
+        )
+
+    def test_planes_dropped_only_when_applied(self):
+        """Tests the number of planes the filter dropped"""
+        self.assertEqual(
+            self.report(plane_filter={"applied": True, "n_dropped": 8}).planes_dropped, 8
+        )
+        self.assertEqual(
+            self.report(plane_filter={"enabled": True, "applied": False}).planes_dropped, 0
+        )
+
+
+def synthetic_side_flats(height=160, width=200, bias=0.6):
+    """
+    Flats of two laser sides with the same true column profile, their own
+    row profiles, and a mirrored tissue-layout slope in each.
+
+    Returns the two flats, the true column profile and the true row profiles.
+    """
+    x = np.linspace(-1, 1, width)
+    y = np.linspace(-1, 1, height)
+    columns = 1 - 0.1 * x**2
+    rows = {"0": 1 - 0.2 * y**2, "1": 1 - 0.4 * (y - 0.1) ** 2}
+    slope = {"0": np.exp(bias * x / 2), "1": np.exp(-bias * x / 2)}
+    flats = {s: rows[s][:, None] * columns[None, :] * slope[s][None, :] for s in "01"}
+    return flats, columns, rows
+
+
+class TestShareColumnProfile(unittest.TestCase):
+    """Tests for the shared left-to-right profile of the laser sides"""
+
+    def normalized(self, profile):
+        """Profile divided by its mean"""
+        return profile / profile.mean()
+
+    def test_the_mirrored_layout_slope_cancels(self):
+        """Tests that every side gets the true column profile back"""
+        flats, columns, _ = synthetic_side_flats()
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        for side in "01":
+            np.testing.assert_allclose(
+                self.normalized(shared[side].mean(axis=0)), self.normalized(columns), rtol=1e-5
+            )
+
+    def test_each_side_keeps_its_row_profile(self):
+        """Tests that the top-to-bottom shape of each side is unchanged"""
+        flats, _, rows = synthetic_side_flats()
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        for side in "01":
+            np.testing.assert_allclose(
+                self.normalized(shared[side].mean(axis=1)), self.normalized(rows[side]), rtol=1e-5
+            )
+
+    def test_the_two_dimensional_detail_is_kept(self):
+        """Tests that only a function of the column multiplies each flat"""
+        flats, _, _ = synthetic_side_flats()
+        flats["0"][40:50, 60:70] *= 1.2
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        ratio = shared["0"] / flats["0"]
+        np.testing.assert_allclose(ratio.std(axis=0), 0, atol=1e-6)
+
+    def test_normalization(self):
+        """Tests the percentile and the mean normalizations"""
+        flats, _, _ = synthetic_side_flats()
+
+        by_percentile, report = estimation.share_column_profile(flats, scale_percentile=99.9)
+        by_mean, _ = estimation.share_column_profile(flats)
+
+        for side in "01":
+            self.assertAlmostEqual(float(np.percentile(by_percentile[side], 99.9)), 1.0, places=5)
+            self.assertAlmostEqual(float(by_mean[side].mean()), 1.0, places=5)
+            self.assertEqual(by_percentile[side].dtype, np.float32)
+        self.assertEqual(report["normalization"], "percentile 99.9 = 1")
+
+    def test_report(self):
+        """Tests that the report shows the slope removed"""
+        flats, _, _ = synthetic_side_flats()
+
+        _, report = estimation.share_column_profile(flats)
+
+        self.assertTrue(report["applied"])
+        self.assertEqual(report["sides"], ["0", "1"])
+        for side in "01":
+            self.assertGreater(report["column_range_before"][side], report["shared_column_range"])
+
+    def test_invalid_inputs_raise(self):
+        """Tests one side, different shapes and non-positive flats"""
+        flats, _, _ = synthetic_side_flats()
+        cases = [
+            {"0": flats["0"]},
+            {"0": flats["0"], "1": flats["1"][:, :-1]},
+            {"0": flats["0"], "1": flats["1"] * 0},
+            {"0": flats["0"], "1": np.where(flats["1"] > 0.9, np.nan, flats["1"])},
+        ]
+        for case in cases:
+            with self.subTest(sides=sorted(case)):
+                with self.assertRaises(ValueError):
+                    estimation.share_column_profile(case)
+
+
 class TestBuildTilePattern(unittest.TestCase):
     """Tests for the tile selection regex"""
 
@@ -282,6 +537,19 @@ class TestStrictSidecar(unittest.TestCase):
             estimation.read_estimation_report(self.path)
 
         self.assertIn("suspicious", str(context.exception))
+
+    def test_missing_correction_keys_raise(self):
+        """Tests that a renamed scaling, plane filter or darkmap record is not read as fine"""
+        for key in ("scaling", "plane_filter", "darkmap"):
+            with self.subTest(key=key):
+                sidecar = make_sidecar()
+                sidecar.pop(key)
+                self.path.write_text(json.dumps(sidecar))
+
+                with self.assertRaises(ValueError) as context:
+                    estimation.read_estimation_report(self.path)
+
+                self.assertIn(key, str(context.exception))
 
     def test_null_guard_is_accepted(self):
         """Tests a sidecar with guard set to null"""

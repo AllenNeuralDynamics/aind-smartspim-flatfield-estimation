@@ -9,7 +9,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import tifffile as tif
@@ -20,7 +20,7 @@ from aind_smartspim_flatfield_estimation._types import PathLike
 TILE_PATTERN = r"\.zarr$"
 # Keys of the package sidecar that must exist. A renamed key must not
 # silently become "not suspicious".
-REQUIRED_SIDECAR_KEYS = ("suspicious", "guard", "params")
+REQUIRED_SIDECAR_KEYS = ("suspicious", "guard", "params", "scaling", "plane_filter", "darkmap")
 
 
 class FlatfieldEstimationError(RuntimeError):
@@ -34,6 +34,48 @@ class SearchSkippedError(FlatfieldEstimationError):
         self.reason_by_channel = reason_by_channel
         details = "; ".join(f"{channel}: {reason}" for channel, reason in reason_by_channel.items())
         super().__init__(f"Parameter search skipped. {details}")
+
+
+@dataclass(frozen=True)
+class CorrectionOptions:
+    """
+    Options of the package estimation that the capsule sets explicitly,
+    so that a change of a package default does not change the capsule.
+
+    Attributes
+    ----------
+    scale_flatfield: bool
+        True to save the flatfield with its scale_percentile at 1
+        instead of its mean, so the correction almost only brightens.
+        Default: True
+    scale_percentile: float
+        Percentile of the flatfield mapped to 1, in (0, 100].
+        Default: 99.9, the package default.
+    drop_concentrated_planes: bool
+        True to drop the bright planes with one dominant bright region
+        before the fit. The package drops them only when its pre-fit
+        check finds concentrated signal. Default: True
+    darkmap_when_dark_matters: bool
+        True to rebuild the darkfield from the darkest tiles when the
+        pre-fit check finds that the darkfield matters. The rebuilt
+        darkfield is used only if it passes its own checks. Default: True
+    darkmap_n_tiles: int
+        Number of darkest tiles the darkfield is rebuilt from.
+        Default: 12, the package default.
+    share_column_profile: bool
+        Capsule-side, not passed to the package. True to give the flats of
+        all laser sides of a channel the same left-to-right (column)
+        profile, the geometric mean of the sides' profiles, while each side
+        keeps its own top-to-bottom shape. See share_column_profile.
+        Default: True
+    """
+
+    scale_flatfield: bool = True
+    scale_percentile: float = 99.9
+    drop_concentrated_planes: bool = True
+    darkmap_when_dark_matters: bool = True
+    darkmap_n_tiles: int = 12
+    share_column_profile: bool = True
 
 
 @dataclass
@@ -65,6 +107,27 @@ class EstimationReport:
     def search_skipped(self) -> bool:
         """True if the parameter search did not run."""
         return self.search_reason is not None
+
+    @property
+    def darkfield_replaced(self) -> bool:
+        """True if the package used a darkfield rebuilt from the darkest tiles."""
+        return bool((self.sidecar.get("darkmap") or {}).get("applied"))
+
+    @property
+    def darkfield_rebuild_failed(self) -> bool:
+        """True if the darkfield mattered but the rebuilt one failed its checks."""
+        return (self.sidecar.get("darkmap") or {}).get("passed") is False
+
+    @property
+    def flatfield_scaled(self) -> bool:
+        """True if the package scaled the flatfield."""
+        return bool((self.sidecar.get("scaling") or {}).get("applied"))
+
+    @property
+    def planes_dropped(self) -> int:
+        """Number of planes the concentrated-signal filter dropped."""
+        plane_filter = self.sidecar.get("plane_filter") or {}
+        return int(plane_filter.get("n_dropped", 0)) if plane_filter.get("applied") else 0
 
 
 def build_tile_pattern(tile_ids: Sequence[str]) -> str:
@@ -105,12 +168,14 @@ def build_estimate_argv(
     max_search_minutes: float,
     validate: bool = True,
     tile_pattern: str = TILE_PATTERN,
+    options: CorrectionOptions = CorrectionOptions(),
 ) -> List[str]:
     """
     Builds the command-line arguments for the package estimation.
 
     The list never has --skip-search. The parameter
-    search is mandatory.
+    search is mandatory. --upsample is always passed: the capsule reads
+    the full-resolution flatfield and darkfield.
 
     Parameters
     ----------
@@ -132,11 +197,14 @@ def build_estimate_argv(
     tile_pattern: str
         Regex that selects the tiles. Default: all the zarr tiles.
         Use build_tile_pattern to select the tiles of one side.
+    options: CorrectionOptions
+        Scaling, plane filter and darkfield rebuild options. Every one
+        is passed explicitly. Default: CorrectionOptions()
 
     Returns
     -------
     List[str]
-        Arguments for aind_flatfield_correction ... estimate.main
+        Arguments for aind_flatfield_correction ... cli.main
     """
     argv = [
         str(channel_path),
@@ -154,7 +222,19 @@ def build_estimate_argv(
         "fit",
         "--max-search-minutes",
         str(max_search_minutes),
+        "--upsample",
+        "--scale-flatfield" if options.scale_flatfield else "--no-scale-flatfield",
+        "--scale-percentile",
+        str(options.scale_percentile),
+        "--darkmap-n-tiles",
+        str(options.darkmap_n_tiles),
     ]
+
+    if options.drop_concentrated_planes:
+        argv.append("--drop-concentrated-planes")
+
+    if options.darkmap_when_dark_matters:
+        argv.append("--darkmap-when-dark-matters")
 
     if validate:
         argv.append("--validate")
@@ -172,7 +252,7 @@ def run_estimate(argv: List[str]) -> None:
         Arguments from build_estimate_argv.
     """
     # Imported here because the package loads jax, which is slow.
-    from aind_flatfield_correction.core.basicpy.estimate import main
+    from aind_flatfield_correction.core.basicpy.cli import main
 
     try:
         main(argv)
@@ -228,6 +308,131 @@ def read_estimation_report(sidecar_path: PathLike) -> EstimationReport:
     )
 
 
+def share_column_profile(
+    flats: Dict[str, np.ndarray], scale_percentile: Optional[float] = None
+) -> Tuple[Dict[str, np.ndarray], dict]:
+    """
+    Gives the flats of all laser sides the same left-to-right profile.
+
+    SmartSPIM lights each tile from one side. The two light sheets have
+    their own optics, so the top-to-bottom shape of the illumination
+    differs between the sides, and each side gets its own flatfield. Left
+    to right, along the propagation of the sheet, the illumination is even
+    and the camera vignetting is shared, so the true column profile is the
+    same for both sides. A flat fitted on one side's tiles cannot tell that
+    profile from the layout of the tissue in those tiles: the tiles of the
+    left side see background on their left and tissue on their right, the
+    tiles of the right side the mirror image. That layout becomes a
+    left-to-right slope in each side's flat, of opposite sign, which the
+    correction turns into seams between neighbouring tiles.
+
+    Each side's column profile (mean over rows, divided by the mean) is
+    replaced by the geometric mean of the sides' column profiles, in which
+    the mirrored layouts cancel:
+
+        shared(x) = exp(mean_s log c_s(x))
+        flat'_s(y, x) = flat_s(y, x) / c_s(x) * shared(x)
+
+    so every side keeps its top-to-bottom shape and its 2-D detail. Each
+    result is then normalized again, its scale_percentile mapped to 1 (as
+    the package's scaling) or its mean to 1.
+
+    Parameters
+    ----------
+    flats: Dict[str, np.ndarray]
+        Full-resolution flatfield of each laser side, shape (height, width),
+        all the same shape.
+    scale_percentile: Optional[float]
+        Percentile mapped to 1 after the change, or None to normalize to a
+        mean of 1. Default: None
+
+    Raises
+    ------
+    ValueError:
+        With fewer than two sides, flats of different shapes, or a flat
+        that is not finite and positive.
+
+    Returns
+    -------
+    Tuple[Dict[str, np.ndarray], dict]
+        The new flat of each side (float32, same shape), and a report: the
+        left-to-right range (max / min) of each side's column profile
+        before, of the shared profile, and the normalization.
+    """
+    if len(flats) < 2:
+        raise ValueError("Sharing the column profile needs the flats of at least two sides.")
+
+    arrays = {side: np.asarray(flat, dtype=np.float64) for side, flat in flats.items()}
+    shapes = {flat.shape for flat in arrays.values()}
+    if len(shapes) != 1 or len(next(iter(shapes))) != 2:
+        raise ValueError(f"The flats must be 2-D with the same shape, got {shapes}.")
+    for side, flat in arrays.items():
+        if not np.all(np.isfinite(flat)) or flat.min() <= 0:
+            raise ValueError(f"The flat of side {side} is not finite and positive.")
+
+    profiles = {side: flat.mean(axis=0) / flat.mean() for side, flat in arrays.items()}
+    shared = np.exp(np.mean([np.log(profile) for profile in profiles.values()], axis=0))
+
+    shared_flats, scales = {}, {}
+    for side, flat in arrays.items():
+        combined = flat / profiles[side][None, :] * shared[None, :]
+        scale = (
+            float(np.percentile(combined, scale_percentile))
+            if scale_percentile is not None
+            else float(combined.mean())
+        )
+        shared_flats[side] = (combined / scale).astype(np.float32)
+        scales[side] = scale
+
+    report = {
+        "applied": True,
+        "method": "column profile = geometric mean of the sides' column profiles",
+        "sides": sorted(arrays),
+        "column_range_before": {
+            side: float(profile.max() / profile.min()) for side, profile in profiles.items()
+        },
+        "shared_column_range": float(shared.max() / shared.min()),
+        "normalization": (
+            f"percentile {scale_percentile:g} = 1" if scale_percentile is not None else "mean = 1"
+        ),
+        "scale": scales,
+    }
+    return shared_flats, report
+
+
+def write_flat_array(
+    flatfield: np.ndarray,
+    channel_name: str,
+    side: str,
+    results_folder: PathLike,
+) -> str:
+    """
+    Writes a flatfield array as the tif of one laser side of one channel.
+
+    Parameters
+    ----------
+    flatfield: np.ndarray
+        Full-resolution flatfield, shape (height, width).
+    channel_name: str
+        Channel name used in the file name.
+    side: str
+        Laser side, as in laser_tiles.json.
+    results_folder: PathLike
+        Folder where the tif file is written.
+
+    Returns
+    -------
+    str
+        Path of the written file.
+    """
+    output_path = str(
+        Path(results_folder).joinpath(f"estimated_flat_laser_{channel_name}_side_{side}.tif")
+    )
+    tif.imwrite(output_path, np.asarray(flatfield, dtype=np.float32))
+
+    return output_path
+
+
 def write_flat(
     flatfield_path: PathLike,
     channel_name: str,
@@ -254,10 +459,42 @@ def write_flat(
     str
         Path of the written file.
     """
-    flatfield = np.load(flatfield_path).astype(np.float32)
+    return write_flat_array(np.load(flatfield_path), channel_name, side, results_folder)
+
+
+def write_dark(
+    darkfield_path: PathLike,
+    channel_name: str,
+    side: str,
+    results_folder: PathLike,
+) -> str:
+    """
+    Writes the darkfield tif of one laser side of one channel: the
+    darkfield the package subtracted to estimate the flatfield. It is
+    the microscope darkfield, or the one rebuilt from the darkest tiles
+    when the darkfield matters and the rebuilt one passed its checks.
+    The flatfield is valid only with this darkfield.
+
+    Parameters
+    ----------
+    darkfield_path: PathLike
+        Path to the full-resolution darkfield (.npy) from the package.
+    channel_name: str
+        Channel name used in the file name.
+    side: str
+        Laser side, as in laser_tiles.json.
+    results_folder: PathLike
+        Folder where the tif file is written.
+
+    Returns
+    -------
+    str
+        Path of the written file.
+    """
+    darkfield = np.load(darkfield_path).astype(np.float32)
     output_path = str(
-        Path(results_folder).joinpath(f"estimated_flat_laser_{channel_name}_side_{side}.tif")
+        Path(results_folder).joinpath(f"estimated_dark_laser_{channel_name}_side_{side}.tif")
     )
-    tif.imwrite(output_path, flatfield)
+    tif.imwrite(output_path, darkfield)
 
     return output_path

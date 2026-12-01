@@ -63,11 +63,14 @@ class CorrectionOptions:
         Number of darkest tiles the darkfield is rebuilt from.
         Default: 12, the package default.
     share_column_profile: bool
-        Capsule-side, not passed to the package. True to give the flats of
-        all laser sides of a channel the same left-to-right (column)
-        profile, the geometric mean of the sides' profiles, while each side
-        keeps its own top-to-bottom shape. See share_column_profile.
-        Default: True
+        Capsule-side, not passed to the package. True to remove the
+        tissue-layout tilt from the left-to-right (column) profile of the
+        laser sides' flats, while each side keeps its own top-to-bottom
+        shape. See share_column_profile. Default: True
+    column_profile_method: str
+        Capsule-side. "symmetric": each side's profile is replaced by its
+        own symmetric part; "mirror": by the geometric mean of the sides'
+        profiles. Default: "symmetric"
     """
 
     scale_flatfield: bool = True
@@ -76,6 +79,7 @@ class CorrectionOptions:
     darkmap_when_dark_matters: bool = True
     darkmap_n_tiles: int = 12
     share_column_profile: bool = True
+    column_profile_method: str = "symmetric"
 
 
 @dataclass
@@ -308,34 +312,53 @@ def read_estimation_report(sidecar_path: PathLike) -> EstimationReport:
     )
 
 
+COLUMN_PROFILE_METHODS = ("symmetric", "mirror")
+
+
 def share_column_profile(
-    flats: Dict[str, np.ndarray], scale_percentile: Optional[float] = None
+    flats: Dict[str, np.ndarray],
+    scale_percentile: Optional[float] = None,
+    method: str = "symmetric",
 ) -> Tuple[Dict[str, np.ndarray], dict]:
     """
-    Gives the flats of all laser sides the same left-to-right profile.
+    Removes the tissue-layout tilt from the left-to-right profile of the
+    flats of the laser sides.
 
     SmartSPIM lights each tile from one side. The two light sheets have
     their own optics, so the top-to-bottom shape of the illumination
     differs between the sides, and each side gets its own flatfield. Left
     to right, along the propagation of the sheet, the illumination is even
-    and the camera vignetting is shared, so the true column profile is the
-    same for both sides. A flat fitted on one side's tiles cannot tell that
-    profile from the layout of the tissue in those tiles: the tiles of the
-    left side see background on their left and tissue on their right, the
+    and the camera vignetting is shared and symmetric about the centre of
+    the field. A flat fitted on one side's tiles cannot tell that profile
+    from the layout of the tissue in those tiles: the tiles of the left
+    side see background on their left and tissue on their right, the
     tiles of the right side the mirror image. That layout becomes a
-    left-to-right slope in each side's flat, of opposite sign, which the
-    correction turns into seams between neighbouring tiles.
+    one-way left-to-right tilt in each side's flat, of opposite sign, which
+    the correction turns into seams between neighbouring tiles.
 
-    Each side's column profile (mean over rows, divided by the mean) is
-    replaced by the geometric mean of the sides' column profiles, in which
-    the mirrored layouts cancel:
+    Each side's column profile c_s(x) (mean over rows, divided by the
+    mean) is replaced by a profile without the tilt:
 
-        shared(x) = exp(mean_s log c_s(x))
-        flat'_s(y, x) = flat_s(y, x) / c_s(x) * shared(x)
+        flat'_s(y, x) = flat_s(y, x) / c_s(x) * shared_s(x)
 
-    so every side keeps its top-to-bottom shape and its 2-D detail. Each
-    result is then normalized again, its scale_percentile mapped to 1 (as
-    the package's scaling) or its mean to 1.
+    so every side keeps its top-to-bottom shape and its 2-D detail.
+
+    method "symmetric" (default): shared_s(x) = sqrt(c_s(x) c_s(W-1-x)),
+    the symmetric part of the side's own profile (in log, the mean of the
+    profile and its mirror image). The one-way tilt cancels; the symmetric
+    vignetting is kept. It needs no other side, and it works however well
+    the sides' layouts mirror each other, but it cannot keep a real
+    asymmetric left-to-right falloff. On four SmartSPIM datasets (16
+    channels) it left 3.3% median / 6.6% worst seams between neighbouring
+    tiles (raw tiles 3.1% / 5.5%).
+
+    method "mirror": shared(x) = exp(mean_s log c_s(x)), the geometric mean
+    of the sides' profiles, the same for every side. The tilts cancel only
+    as far as the sides' layouts are exact mirror images (4.1% median /
+    17% worst on the same data). Needs at least two sides.
+
+    Each result is then normalized again, its scale_percentile mapped to 1
+    (as the package's scaling) or its mean to 1.
 
     Parameters
     ----------
@@ -345,22 +368,30 @@ def share_column_profile(
     scale_percentile: Optional[float]
         Percentile mapped to 1 after the change, or None to normalize to a
         mean of 1. Default: None
+    method: str
+        "symmetric" or "mirror". Default: "symmetric"
 
     Raises
     ------
     ValueError:
-        With fewer than two sides, flats of different shapes, or a flat
-        that is not finite and positive.
+        With no flat, an unknown method, "mirror" with fewer than two
+        sides, flats of different shapes, or a flat that is not finite and
+        positive.
 
     Returns
     -------
     Tuple[Dict[str, np.ndarray], dict]
         The new flat of each side (float32, same shape), and a report: the
-        left-to-right range (max / min) of each side's column profile
-        before, of the shared profile, and the normalization.
+        method, the left-to-right range (max / min) of each side's column
+        profile before and after, the range of the tilt removed from each
+        side (c_s / shared_s), and the normalization.
     """
-    if len(flats) < 2:
-        raise ValueError("Sharing the column profile needs the flats of at least two sides.")
+    if method not in COLUMN_PROFILE_METHODS:
+        raise ValueError(f"method must be one of {COLUMN_PROFILE_METHODS}, got {method!r}.")
+    if not flats or (method == "mirror" and len(flats) < 2):
+        raise ValueError(
+            f"The {method} column profile needs the flats of {'two sides' if method == 'mirror' else 'one side'} at least."
+        )
 
     arrays = {side: np.asarray(flat, dtype=np.float64) for side, flat in flats.items()}
     shapes = {flat.shape for flat in arrays.values()}
@@ -371,11 +402,19 @@ def share_column_profile(
             raise ValueError(f"The flat of side {side} is not finite and positive.")
 
     profiles = {side: flat.mean(axis=0) / flat.mean() for side, flat in arrays.items()}
-    shared = np.exp(np.mean([np.log(profile) for profile in profiles.values()], axis=0))
+    if method == "symmetric":
+        description = (
+            "column profile = symmetric part of each side's own profile, sqrt(c(x) c(W-1-x))"
+        )
+        shared = {side: np.sqrt(profile * profile[::-1]) for side, profile in profiles.items()}
+    else:
+        description = "column profile = geometric mean of the sides' column profiles"
+        mean = np.exp(np.mean([np.log(profile) for profile in profiles.values()], axis=0))
+        shared = {side: mean for side in profiles}
 
     shared_flats, scales = {}, {}
     for side, flat in arrays.items():
-        combined = flat / profiles[side][None, :] * shared[None, :]
+        combined = flat / profiles[side][None, :] * shared[side][None, :]
         scale = (
             float(np.percentile(combined, scale_percentile))
             if scale_percentile is not None
@@ -384,19 +423,21 @@ def share_column_profile(
         shared_flats[side] = (combined / scale).astype(np.float32)
         scales[side] = scale
 
+    ratio = lambda profile: float(profile.max() / profile.min())  # noqa: E731
     report = {
         "applied": True,
-        "method": "column profile = geometric mean of the sides' column profiles",
+        "method": description,
         "sides": sorted(arrays),
-        "column_range_before": {
-            side: float(profile.max() / profile.min()) for side, profile in profiles.items()
-        },
-        "shared_column_range": float(shared.max() / shared.min()),
+        "column_range_before": {side: ratio(profile) for side, profile in profiles.items()},
+        "column_range_after": {side: ratio(profile) for side, profile in shared.items()},
+        "tilt_removed_range": {side: ratio(profiles[side] / shared[side]) for side in profiles},
         "normalization": (
             f"percentile {scale_percentile:g} = 1" if scale_percentile is not None else "mean = 1"
         ),
         "scale": scales,
     }
+    if method == "mirror":
+        report["shared_column_range"] = ratio(next(iter(shared.values())))
     return shared_flats, report
 
 

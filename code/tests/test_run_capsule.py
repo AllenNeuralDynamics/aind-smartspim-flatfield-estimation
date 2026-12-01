@@ -111,6 +111,11 @@ class TestRunEstimation(unittest.TestCase):
         processing = json.loads(self.results.joinpath("metadata", "processing.json").read_text())
         return processing["data_processes"]
 
+    def side_record(self, side):
+        """The column_profile record of one side's data process"""
+        process = next(p for p in self.data_processes() if p["name"].endswith(f"side_{side}"))
+        return process["output_parameters"]["column_profile"]
+
     def assert_outputs_written(self, channel):
         """Checks the files that the destripe capsule needs"""
         flats = list(self.results.glob(f"estimated_flat_laser_{channel}*.tif"))
@@ -145,9 +150,10 @@ class TestRunEstimation(unittest.TestCase):
 
         self.assert_outputs_written("ch_a")
         self.assertEqual(len(self.data_processes()), 1)
-        self.assertEqual(
-            self.data_processes()[0]["notes"], "Flatfield estimation for channel ch_a, side 0"
-        )
+        notes = self.data_processes()[0]["notes"]
+        self.assertTrue(notes.startswith("Flatfield estimation for channel ch_a, side 0"))
+        for flag in ("SUSPICIOUS", "SKIPPED", "REBUILT", "FAILED", "DROPPED", "NOT SCALED"):
+            self.assertNotIn(flag, notes)
 
     def test_two_channels_call_the_package_twice(self):
         """Tests the package gets one folder per channel"""
@@ -551,7 +557,7 @@ class TestPerSide(TestRunEstimation):
             record = process["output_parameters"]["column_profile"]
             self.assertTrue(record["applied"])
             self.assertEqual(record["sides"], ["0", "1"])
-            self.assertIn("Column profile shared", process["notes"])
+            self.assertIn("Tissue-layout tilt removed", process["notes"])
 
     def test_sharing_can_be_turned_off(self):
         """Tests that --no-share-column-profile keeps the package flats"""
@@ -570,16 +576,49 @@ class TestPerSide(TestRunEstimation):
         for process in self.data_processes():
             self.assertFalse(process["output_parameters"]["column_profile"]["applied"])
 
-    def test_one_side_keeps_its_flat(self):
-        """Tests a dataset with tiles in one laser side only"""
+    def test_one_side_gets_its_symmetric_profile(self):
+        """Tests that one laser side alone loses its tilt (symmetric method)"""
         self.add_channel("ch_a")
 
         self.run_with(FakePackage())
+
+        columns = self.flat_tif("0").mean(axis=0)
+        np.testing.assert_allclose(columns, columns[::-1], rtol=1e-5)
+        package = self.package_flat("0").mean(axis=0)
+        self.assertGreater(abs(np.log(package[-1] / package[0])), 0.1)
+        record = self.data_processes()[0]["output_parameters"]["column_profile"]
+        self.assertTrue(record["applied"])
+        self.assertEqual(record["sides"], ["0"])
+
+    def test_one_side_keeps_its_flat_with_the_mirror_method(self):
+        """Tests that the mirror method needs two sides"""
+        self.add_channel("ch_a")
+
+        with patch.object(estimation, "run_estimate", FakePackage()):
+            run_capsule.run_estimation(
+                self.data,
+                self.results,
+                options=estimation.CorrectionOptions(column_profile_method="mirror"),
+            )
 
         np.testing.assert_allclose(self.flat_tif("0"), self.package_flat("0"))
         record = self.data_processes()[0]["output_parameters"]["column_profile"]
         self.assertFalse(record["applied"])
         self.assertIn("one laser side", record["reason"])
+
+    def test_the_symmetric_profile_is_per_side(self):
+        """Tests that each side's flat becomes left-right symmetric"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        self.run_with(FakePackage())
+
+        for side in "01":
+            columns = self.flat_tif(side).mean(axis=0)
+            np.testing.assert_allclose(columns, columns[::-1], rtol=1e-5)
+            record = self.side_record(side)
+            self.assertIn("symmetric", record["method"])
+            self.assertGreater(record["tilt_removed_range"][side], 1.1)
 
     def test_two_channels_two_sides_call_the_package_four_times(self):
         """Tests the channel by side loop"""
@@ -649,6 +688,13 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(args.darkmap_n_tiles, 12)
         self.assertTrue(args.share_column_profile)
         self.assertFalse(run_capsule.parse_args(["--no-share-column-profile"]).share_column_profile)
+        self.assertEqual(args.column_profile_method, "symmetric")
+        self.assertEqual(
+            run_capsule.parse_args(["--column-profile-method", "mirror"]).column_profile_method,
+            "mirror",
+        )
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            run_capsule.parse_args(["--column-profile-method", "pooled"])
 
     def test_correction_options_can_be_turned_off(self):
         """Tests the --no- forms and custom values"""
@@ -732,6 +778,7 @@ class TestMain(unittest.TestCase):
 
         options = mock_run.call_args.kwargs["options"]
         self.assertTrue(options.share_column_profile)
+        self.assertEqual(options.column_profile_method, "symmetric")
         self.assertFalse(options.darkmap_when_dark_matters)
         self.assertEqual(options.darkmap_n_tiles, 5)
         self.assertTrue(options.scale_flatfield)

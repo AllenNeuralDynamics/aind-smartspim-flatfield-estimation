@@ -454,21 +454,82 @@ class TestShareColumnProfile(unittest.TestCase):
         self.assertEqual(report["normalization"], "percentile 99.9 = 1")
 
     def test_report(self):
-        """Tests that the report shows the slope removed"""
+        """Tests that the report shows the tilt removed"""
         flats, _, _ = synthetic_side_flats()
 
         _, report = estimation.share_column_profile(flats)
 
         self.assertTrue(report["applied"])
         self.assertEqual(report["sides"], ["0", "1"])
+        self.assertIn("symmetric", report["method"])
+        self.assertNotIn("shared_column_range", report)
         for side in "01":
-            self.assertGreater(report["column_range_before"][side], report["shared_column_range"])
+            self.assertGreater(
+                report["column_range_before"][side], report["column_range_after"][side]
+            )
+            # bias 0.6 across the field: exp(0.6) between the two edges
+            self.assertAlmostEqual(report["tilt_removed_range"][side], np.exp(0.6), places=5)
+
+    def test_symmetric_works_with_one_side(self):
+        """Tests that one side alone gets its true column profile back"""
+        flats, columns, rows = synthetic_side_flats()
+
+        shared, report = estimation.share_column_profile({"0": flats["0"]})
+
+        np.testing.assert_allclose(
+            self.normalized(shared["0"].mean(axis=0)), self.normalized(columns), rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            self.normalized(shared["0"].mean(axis=1)), self.normalized(rows["0"]), rtol=1e-5
+        )
+        self.assertEqual(report["sides"], ["0"])
+
+    def test_symmetric_does_not_need_exactly_mirrored_sides(self):
+        """Tests sides whose tilts differ: symmetric recovers both, mirror leaves a tilt"""
+        flats, columns, _ = synthetic_side_flats()
+        x = np.linspace(-1, 1, flats["1"].shape[1])
+        flats["1"] = flats["1"] * np.exp(0.2 * x)[None, :]  # side 1 tilt weaker than side 0's
+
+        symmetric, _ = estimation.share_column_profile(flats)
+        mirror, _ = estimation.share_column_profile(flats, method="mirror")
+
+        for side in "01":
+            np.testing.assert_allclose(
+                self.normalized(symmetric[side].mean(axis=0)), self.normalized(columns), rtol=1e-5
+            )
+        left_right = mirror["0"].mean(axis=0)
+        self.assertGreater(abs(np.log(left_right[-1] / left_right[0])), 0.05)
+
+    def test_symmetric_cannot_keep_an_asymmetric_falloff(self):
+        """Tests the limit: a real one-sided falloff is removed with the tilt"""
+        flats, columns, _ = synthetic_side_flats(bias=0)
+        x = np.linspace(-1, 1, flats["0"].shape[1])
+        lopsided = columns * np.exp(0.1 * x)
+        flats = {"0": flats["0"] / columns[None, :] * lopsided[None, :]}
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        np.testing.assert_allclose(
+            self.normalized(shared["0"].mean(axis=0)), self.normalized(columns), rtol=1e-5
+        )
+
+    def test_mirror_method_gives_both_sides_the_geometric_mean(self):
+        """Tests method='mirror'"""
+        flats, columns, _ = synthetic_side_flats()
+
+        shared, report = estimation.share_column_profile(flats, method="mirror")
+
+        profiles = {s: self.normalized(shared[s].mean(axis=0)) for s in "01"}
+        np.testing.assert_allclose(profiles["0"], profiles["1"], rtol=1e-5)
+        np.testing.assert_allclose(profiles["0"], self.normalized(columns), rtol=1e-5)
+        self.assertIn("geometric mean", report["method"])
+        self.assertIn("shared_column_range", report)
 
     def test_invalid_inputs_raise(self):
         """Tests one side, different shapes and non-positive flats"""
         flats, _, _ = synthetic_side_flats()
         cases = [
-            {"0": flats["0"]},
+            {},
             {"0": flats["0"], "1": flats["1"][:, :-1]},
             {"0": flats["0"], "1": flats["1"] * 0},
             {"0": flats["0"], "1": np.where(flats["1"] > 0.9, np.nan, flats["1"])},
@@ -477,6 +538,10 @@ class TestShareColumnProfile(unittest.TestCase):
             with self.subTest(sides=sorted(case)):
                 with self.assertRaises(ValueError):
                     estimation.share_column_profile(case)
+        with self.assertRaises(ValueError):
+            estimation.share_column_profile({"0": flats["0"]}, method="mirror")
+        with self.assertRaises(ValueError):
+            estimation.share_column_profile(flats, method="pooled")
 
 
 class TestBuildTilePattern(unittest.TestCase):

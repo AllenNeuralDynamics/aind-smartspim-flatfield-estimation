@@ -111,6 +111,11 @@ class TestRunEstimation(unittest.TestCase):
         processing = json.loads(self.results.joinpath("metadata", "processing.json").read_text())
         return processing["data_processes"]
 
+    def side_record(self, side):
+        """The column_profile record of one side's data process"""
+        process = next(p for p in self.data_processes() if p["name"].endswith(f"side_{side}"))
+        return process["output_parameters"]["column_profile"]
+
     def assert_outputs_written(self, channel):
         """Checks the files that the destripe capsule needs"""
         flats = list(self.results.glob(f"estimated_flat_laser_{channel}*.tif"))
@@ -145,9 +150,10 @@ class TestRunEstimation(unittest.TestCase):
 
         self.assert_outputs_written("ch_a")
         self.assertEqual(len(self.data_processes()), 1)
-        self.assertEqual(
-            self.data_processes()[0]["notes"], "Flatfield estimation for channel ch_a, side 0"
-        )
+        notes = self.data_processes()[0]["notes"]
+        self.assertTrue(notes.startswith("Flatfield estimation for channel ch_a, side 0"))
+        for flag in ("SUSPICIOUS", "SKIPPED", "REBUILT", "FAILED", "DROPPED", "NOT SCALED"):
+            self.assertNotIn(flag, notes)
 
     def test_two_channels_call_the_package_twice(self):
         """Tests the package gets one folder per channel"""
@@ -491,6 +497,47 @@ class TestPerSide(TestRunEstimation):
         self.assertIn(reason, process["notes"])
         self.assertFalse(process["output_parameters"]["darkmap"]["passed"])
 
+    def test_a_side_that_cannot_be_corrected_keeps_its_flat(self):
+        """Tests a non-positive package flat: kept, recorded, the run goes on"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        class BadSideOne(FakePackage):
+            def __call__(self, argv):
+                super().__call__(argv)
+                name = argv[argv.index("--output-name") + 1]
+                if name.endswith("_side_1"):
+                    folder = Path(argv[argv.index("--output-folder") + 1])
+                    flat = np.load(folder / f"flatfield_{name}_level0.npy")
+                    flat[0, 0] = 0
+                    np.save(folder / f"flatfield_{name}_level0.npy", flat)
+
+        with self.assertLogs(run_capsule.logger, level="WARNING"):
+            self.run_with(BadSideOne())
+
+        np.testing.assert_allclose(self.flat_tif("1"), self.package_flat("1"))
+        self.assertFalse(self.side_record("1")["applied"])
+        self.assertIn("not finite and positive", self.side_record("1")["reason"])
+        columns = self.flat_tif("0").mean(axis=0)
+        np.testing.assert_allclose(columns, columns[::-1], rtol=1e-5)
+        self.assertTrue(self.side_record("0")["applied"])
+
+    def test_each_side_uses_its_own_scaling(self):
+        """Tests a scaled side (99.9th percentile = 1) next to an unscaled one (mean = 1)"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+        sidecars = {
+            "ch_a_side_0": make_sidecar(),
+            "ch_a_side_1": {**make_sidecar(), "scaling": {"applied": False, "reason": "min <= 0"}},
+        }
+
+        self.run_with(FakePackage(sidecars))
+
+        self.assertAlmostEqual(float(np.percentile(self.flat_tif("0"), 99.9)), 1.0, places=5)
+        self.assertAlmostEqual(float(self.flat_tif("1").mean()), 1.0, places=5)
+        self.assertEqual(self.side_record("0")["normalization"], "percentile 99.9 = 1")
+        self.assertEqual(self.side_record("1")["normalization"], "mean = 1")
+
     def test_flatfield_that_could_not_be_scaled_is_flagged(self):
         """Tests the note and warning when scaling was asked for but not applied"""
         self.add_channel("ch_a")
@@ -518,6 +565,7 @@ class TestPerSide(TestRunEstimation):
             )
 
         self.assertNotIn("NOT SCALED", self.data_processes()[0]["notes"])
+        self.assertAlmostEqual(float(self.flat_tif("0").mean()), 1.0, places=5)
 
     def flat_tif(self, side):
         """Reads the flatfield tif of channel ch_a"""
@@ -533,15 +581,13 @@ class TestPerSide(TestRunEstimation):
             / f"flatfield_ch_a_side_{side}_level0.npy"
         )
 
-    def test_both_sides_share_the_column_profile(self):
-        """Tests that the opposite slopes cancel and each side keeps its rows"""
+    def test_both_sides_lose_their_tilt(self):
+        """Tests that each side's tilt is removed and each keeps its rows"""
         self.use_two_sides()
         self.add_channel("ch_a")
 
         self.run_with(FakePackage())
 
-        columns = {s: self.flat_tif(s).mean(axis=0) / self.flat_tif(s).mean() for s in "01"}
-        np.testing.assert_allclose(columns["0"], columns["1"], rtol=1e-5)
         for side in "01":
             rows = self.flat_tif(side).mean(axis=1)
             expected = self.package_flat(side).mean(axis=1)
@@ -550,8 +596,8 @@ class TestPerSide(TestRunEstimation):
         for process in self.data_processes():
             record = process["output_parameters"]["column_profile"]
             self.assertTrue(record["applied"])
-            self.assertEqual(record["sides"], ["0", "1"])
-            self.assertIn("Column profile shared", process["notes"])
+            self.assertEqual(record["sides"], [process["name"][-1]])
+            self.assertIn("Tissue-layout tilt removed", process["notes"])
 
     def test_sharing_can_be_turned_off(self):
         """Tests that --no-share-column-profile keeps the package flats"""
@@ -570,16 +616,33 @@ class TestPerSide(TestRunEstimation):
         for process in self.data_processes():
             self.assertFalse(process["output_parameters"]["column_profile"]["applied"])
 
-    def test_one_side_keeps_its_flat(self):
-        """Tests a dataset with tiles in one laser side only"""
+    def test_one_side_gets_its_symmetric_profile(self):
+        """Tests that one laser side alone loses its tilt (symmetric method)"""
         self.add_channel("ch_a")
 
         self.run_with(FakePackage())
 
-        np.testing.assert_allclose(self.flat_tif("0"), self.package_flat("0"))
+        columns = self.flat_tif("0").mean(axis=0)
+        np.testing.assert_allclose(columns, columns[::-1], rtol=1e-5)
+        package = self.package_flat("0").mean(axis=0)
+        self.assertGreater(abs(np.log(package[-1] / package[0])), 0.1)
         record = self.data_processes()[0]["output_parameters"]["column_profile"]
-        self.assertFalse(record["applied"])
-        self.assertIn("one laser side", record["reason"])
+        self.assertTrue(record["applied"])
+        self.assertEqual(record["sides"], ["0"])
+
+    def test_the_symmetric_profile_is_per_side(self):
+        """Tests that each side's flat becomes left-right symmetric"""
+        self.use_two_sides()
+        self.add_channel("ch_a")
+
+        self.run_with(FakePackage())
+
+        for side in "01":
+            columns = self.flat_tif(side).mean(axis=0)
+            np.testing.assert_allclose(columns, columns[::-1], rtol=1e-5)
+            record = self.side_record(side)
+            self.assertIn("symmetric", record["method"])
+            self.assertGreater(record["tilt_removed_range"][side], 1.1)
 
     def test_two_channels_two_sides_call_the_package_four_times(self):
         """Tests the channel by side loop"""

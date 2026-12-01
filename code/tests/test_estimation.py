@@ -402,14 +402,14 @@ def synthetic_side_flats(height=160, width=200, bias=0.6):
 
 
 class TestShareColumnProfile(unittest.TestCase):
-    """Tests for the shared left-to-right profile of the laser sides"""
+    """Tests for the symmetric left-to-right profile of the laser sides' flats"""
 
     def normalized(self, profile):
         """Profile divided by its mean"""
         return profile / profile.mean()
 
-    def test_the_mirrored_layout_slope_cancels(self):
-        """Tests that every side gets the true column profile back"""
+    def test_the_layout_tilt_cancels(self):
+        """Tests that every side gets the true (symmetric) column profile back"""
         flats, columns, _ = synthetic_side_flats()
 
         shared, _ = estimation.share_column_profile(flats)
@@ -454,21 +454,79 @@ class TestShareColumnProfile(unittest.TestCase):
         self.assertEqual(report["normalization"], "percentile 99.9 = 1")
 
     def test_report(self):
-        """Tests that the report shows the slope removed"""
+        """Tests that the report shows the tilt removed"""
         flats, _, _ = synthetic_side_flats()
 
         _, report = estimation.share_column_profile(flats)
 
         self.assertTrue(report["applied"])
         self.assertEqual(report["sides"], ["0", "1"])
+        self.assertIn("symmetric", report["method"])
         for side in "01":
-            self.assertGreater(report["column_range_before"][side], report["shared_column_range"])
+            self.assertGreater(
+                report["column_range_before"][side], report["column_range_after"][side]
+            )
+            # bias 0.6 across the field: exp(0.6) between the two edges
+            self.assertAlmostEqual(report["tilt_removed_range"][side], np.exp(0.6), places=5)
+
+    def test_the_tilt_removed_is_not_the_range_before(self):
+        """Tests tilt_removed_range on a profile whose range is not only the tilt"""
+        flats, _, _ = synthetic_side_flats(bias=0.4)
+        x = np.linspace(-1, 1, flats["0"].shape[1])
+        flats["0"] = flats["0"] * (1 - 0.3 * x**2)[None, :]  # deeper symmetric falloff
+
+        _, report = estimation.share_column_profile({"0": flats["0"]})
+
+        self.assertAlmostEqual(report["tilt_removed_range"]["0"], np.exp(0.4), places=5)
+        self.assertNotAlmostEqual(
+            report["tilt_removed_range"]["0"], report["column_range_before"]["0"], places=2
+        )
+
+    def test_symmetric_works_with_one_side(self):
+        """Tests that one side alone gets its true column profile back"""
+        flats, columns, rows = synthetic_side_flats()
+
+        shared, report = estimation.share_column_profile({"0": flats["0"]})
+
+        np.testing.assert_allclose(
+            self.normalized(shared["0"].mean(axis=0)), self.normalized(columns), rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            self.normalized(shared["0"].mean(axis=1)), self.normalized(rows["0"]), rtol=1e-5
+        )
+        self.assertEqual(report["sides"], ["0"])
+
+    def test_symmetric_does_not_need_exactly_mirrored_sides(self):
+        """Tests sides whose tilts differ: both get their true column profile back"""
+        flats, columns, _ = synthetic_side_flats()
+        x = np.linspace(-1, 1, flats["1"].shape[1])
+        flats["1"] = flats["1"] * np.exp(0.2 * x)[None, :]  # side 1 tilt weaker than side 0's
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        for side in "01":
+            np.testing.assert_allclose(
+                self.normalized(shared[side].mean(axis=0)), self.normalized(columns), rtol=1e-5
+            )
+
+    def test_symmetric_cannot_keep_an_asymmetric_falloff(self):
+        """Tests the limit: a real one-sided falloff is removed with the tilt"""
+        flats, columns, _ = synthetic_side_flats(bias=0)
+        x = np.linspace(-1, 1, flats["0"].shape[1])
+        lopsided = columns * np.exp(0.1 * x)
+        flats = {"0": flats["0"] / columns[None, :] * lopsided[None, :]}
+
+        shared, _ = estimation.share_column_profile(flats)
+
+        np.testing.assert_allclose(
+            self.normalized(shared["0"].mean(axis=0)), self.normalized(columns), rtol=1e-5
+        )
 
     def test_invalid_inputs_raise(self):
-        """Tests one side, different shapes and non-positive flats"""
+        """Tests no flat, different shapes and non-positive flats"""
         flats, _, _ = synthetic_side_flats()
         cases = [
-            {"0": flats["0"]},
+            {},
             {"0": flats["0"], "1": flats["1"][:, :-1]},
             {"0": flats["0"], "1": flats["1"] * 0},
             {"0": flats["0"], "1": np.where(flats["1"] > 0.9, np.nan, flats["1"])},

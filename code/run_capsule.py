@@ -118,9 +118,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--share-column-profile",
         action=argparse.BooleanOptionalAction,
         default=defaults.share_column_profile,
-        help="Give the flats of both laser sides of a channel the same left-to-right "
-        "profile (geometric mean of the sides'), keeping each side's top-to-bottom "
-        "shape. Removes the tissue-layout slope a one-side fit learns. Default: on",
+        help="Remove the tissue-layout tilt from each laser side's left-to-right flat profile "
+        "(keep its symmetric part sqrt(c(x) c(W-1-x))), keeping each side's top-to-bottom "
+        "shape. Default: on",
     )
     parser.add_argument(
         "--darkmap-n-tiles",
@@ -283,13 +283,19 @@ def share_channel_column_profile(
     options: estimation.CorrectionOptions,
 ) -> None:
     """
-    Gives the flats of all laser sides of one channel the same column
-    (left-to-right) profile and rewrites their tifs.
+    Removes the tissue-layout tilt from the column (left-to-right) profile
+    of the flats of the laser sides of one channel and rewrites their tifs
+    (estimation.share_column_profile: each side keeps the symmetric part of
+    its own profile).
 
-    The per-side tifs written by estimate_channel_side are replaced by
-    the result of estimation.share_column_profile; the package's per-side
-    flatfields stay in the estimation folders. The decision is recorded
-    in each side's processing record (output_parameters column_profile).
+    Each side is corrected on its own (the name "share" is historical):
+    its tif, written by estimate_channel_side, is replaced by the result of
+    estimation.share_column_profile on that side's flat, normalized to the
+    99.9th percentile if the package scaled that side and to the mean
+    otherwise. A side whose flat is not finite and positive keeps the
+    package flat. The package's per-side flatfields stay in the estimation
+    folders. The decision is recorded in each side's processing record
+    (output_parameters column_profile).
 
     Parameters
     -----------
@@ -305,36 +311,51 @@ def share_channel_column_profile(
 
     options: CorrectionOptions
         share_column_profile turns the step on; scale_percentile is the
-        percentile mapped to 1 again when the package scaled the flats.
+        percentile mapped to 1 again when the package scaled a side's flat.
     """
     if not options.share_column_profile:
-        record = {"applied": False, "reason": "--no-share-column-profile"}
-    elif len(channel_sides) < 2:
-        record = {"applied": False, "reason": "only one laser side has tiles"}
-    else:
-        record = None
-
-    if record is not None:
         for _, data_process, _, _ in channel_sides:
-            update_output_parameters(data_process, column_profile=record)
+            update_output_parameters(
+                data_process,
+                column_profile={"applied": False, "reason": "--no-share-column-profile"},
+            )
         return
 
-    scaled = all(report.flatfield_scaled for _, _, report, _ in channel_sides)
-    flats = {side: np.load(path) for side, _, _, path in channel_sides}
-    shared, report = estimation.share_column_profile(
-        flats, scale_percentile=options.scale_percentile if scaled else None
-    )
-    for side, data_process, _, _ in channel_sides:
-        output_flat = estimation.write_flat_array(shared[side], channel_name, side, results_folder)
-        update_output_parameters(data_process, flatfield_paths=[output_flat], column_profile=report)
-        data_process.notes = (data_process.notes or "") + (
-            f". Column profile shared across sides {report['sides']} (left-to-right range "
-            f"{report['column_range_before'][side]:.2f} -> {report['shared_column_range']:.2f})"
+    # Each side on its own: the symmetric profile needs no other side, and a
+    # side that cannot be corrected must not stop the others.
+    for side, data_process, report, path in channel_sides:
+        flat = np.load(path)
+        if not np.all(np.isfinite(flat)) or flat.min() <= 0:
+            update_output_parameters(
+                data_process,
+                column_profile={"applied": False, "reason": "flat not finite and positive"},
+            )
+            logger.warning(
+                f"Kept the package flat of channel {channel_name}, side {side}: "
+                "it is not finite and positive",
+                extra={"channel": channel_name, "side": side},
+            )
+            continue
+
+        corrected, record = estimation.share_column_profile(
+            {side: flat},
+            scale_percentile=options.scale_percentile if report.flatfield_scaled else None,
         )
-    logger.info(
-        f"Shared the column profile of channel {channel_name} across sides {report['sides']}",
-        extra={"channel": channel_name, "column_profile": report},
-    )
+        output_flat = estimation.write_flat_array(
+            corrected[side], channel_name, side, results_folder
+        )
+        update_output_parameters(data_process, flatfield_paths=[output_flat], column_profile=record)
+        data_process.notes = (data_process.notes or "") + (
+            f". Tissue-layout tilt removed from the column profile (symmetric part kept; "
+            f"left-to-right range {record['column_range_before'][side]:.2f} -> "
+            f"{record['column_range_after'][side]:.2f}, tilt "
+            f"{record['tilt_removed_range'][side]:.2f})"
+        )
+        logger.info(
+            f"Removed the tissue-layout tilt from the column profile of channel "
+            f"{channel_name}, side {side}",
+            extra={"channel": channel_name, "side": side, "column_profile": record},
+        )
 
 
 def estimate_channel_side(

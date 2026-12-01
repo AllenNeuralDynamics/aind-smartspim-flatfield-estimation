@@ -118,18 +118,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--share-column-profile",
         action=argparse.BooleanOptionalAction,
         default=defaults.share_column_profile,
-        help="Give the flats of both laser sides of a channel the same left-to-right "
-        "profile (geometric mean of the sides'), keeping each side's top-to-bottom "
-        "shape. Removes the tissue-layout slope a one-side fit learns. Default: on",
-    )
-    parser.add_argument(
-        "--column-profile-method",
-        choices=estimation.COLUMN_PROFILE_METHODS,
-        default=defaults.column_profile_method,
-        help="How --share-column-profile removes the tissue-layout tilt: 'symmetric' keeps the "
-        "symmetric part of each side's own left-to-right profile (works per side); 'mirror' "
-        "uses the geometric mean of the sides' profiles (needs two sides). "
-        f"Default: {defaults.column_profile_method}",
+        help="Remove the tissue-layout tilt from each laser side's left-to-right flat profile "
+        "(keep its symmetric part sqrt(c(x) c(W-1-x))), keeping each side's top-to-bottom "
+        "shape. Default: on",
     )
     parser.add_argument(
         "--darkmap-n-tiles",
@@ -294,8 +285,8 @@ def share_channel_column_profile(
     """
     Removes the tissue-layout tilt from the column (left-to-right) profile
     of the flats of the laser sides of one channel and rewrites their tifs
-    (estimation.share_column_profile, options.column_profile_method:
-    "symmetric" works per side, "mirror" needs two sides).
+    (estimation.share_column_profile: each side keeps the symmetric part of
+    its own profile).
 
     The per-side tifs written by estimate_channel_side are replaced by
     the result of estimation.share_column_profile; the package's per-side
@@ -315,17 +306,13 @@ def share_channel_column_profile(
         Capsule results folder.
 
     options: CorrectionOptions
-        share_column_profile turns the step on; column_profile_method
-        chooses it; scale_percentile is the percentile mapped to 1 again
-        when the package scaled the flats.
+        share_column_profile turns the step on; scale_percentile is the
+        percentile mapped to 1 again when the package scaled the flats.
     """
-    method = options.column_profile_method
     if not options.share_column_profile:
         record = {"applied": False, "reason": "--no-share-column-profile"}
     elif not channel_sides:
         record = {"applied": False, "reason": "no laser side has tiles"}
-    elif method == "mirror" and len(channel_sides) < 2:
-        record = {"applied": False, "reason": "only one laser side has tiles (mirror needs two)"}
     else:
         record = None
 
@@ -337,20 +324,20 @@ def share_channel_column_profile(
     scaled = all(report.flatfield_scaled for _, _, report, _ in channel_sides)
     flats = {side: np.load(path) for side, _, _, path in channel_sides}
     shared, report = estimation.share_column_profile(
-        flats, scale_percentile=options.scale_percentile if scaled else None, method=method
+        flats, scale_percentile=options.scale_percentile if scaled else None
     )
     for side, data_process, _, _ in channel_sides:
         output_flat = estimation.write_flat_array(shared[side], channel_name, side, results_folder)
         update_output_parameters(data_process, flatfield_paths=[output_flat], column_profile=report)
         data_process.notes = (data_process.notes or "") + (
-            f". Tissue-layout tilt removed from the column profile ({method}; left-to-right "
+            f". Tissue-layout tilt removed from the column profile (symmetric part kept; left-to-right "
             f"range {report['column_range_before'][side]:.2f} -> "
             f"{report['column_range_after'][side]:.2f}, tilt "
             f"{report['tilt_removed_range'][side]:.2f})"
         )
     logger.info(
         f"Removed the tissue-layout tilt from the column profiles of channel {channel_name} "
-        f"({method}, sides {report['sides']})",
+        f"(sides {report['sides']})",
         extra={"channel": channel_name, "column_profile": report},
     )
 
@@ -709,7 +696,6 @@ def main(argv: Optional[List[str]] = None):
         darkmap_when_dark_matters=args.darkmap_when_dark_matters,
         darkmap_n_tiles=args.darkmap_n_tiles,
         share_column_profile=args.share_column_profile,
-        column_profile_method=args.column_profile_method,
     )
 
     setup_logging(

@@ -590,22 +590,6 @@ class TestPerSide(TestRunEstimation):
         self.assertTrue(record["applied"])
         self.assertEqual(record["sides"], ["0"])
 
-    def test_one_side_keeps_its_flat_with_the_mirror_method(self):
-        """Tests that the mirror method needs two sides"""
-        self.add_channel("ch_a")
-
-        with patch.object(estimation, "run_estimate", FakePackage()):
-            run_capsule.run_estimation(
-                self.data,
-                self.results,
-                options=estimation.CorrectionOptions(column_profile_method="mirror"),
-            )
-
-        np.testing.assert_allclose(self.flat_tif("0"), self.package_flat("0"))
-        record = self.data_processes()[0]["output_parameters"]["column_profile"]
-        self.assertFalse(record["applied"])
-        self.assertIn("one laser side", record["reason"])
-
     def test_the_symmetric_profile_is_per_side(self):
         """Tests that each side's flat becomes left-right symmetric"""
         self.use_two_sides()
@@ -688,13 +672,6 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(args.darkmap_n_tiles, 12)
         self.assertTrue(args.share_column_profile)
         self.assertFalse(run_capsule.parse_args(["--no-share-column-profile"]).share_column_profile)
-        self.assertEqual(args.column_profile_method, "symmetric")
-        self.assertEqual(
-            run_capsule.parse_args(["--column-profile-method", "mirror"]).column_profile_method,
-            "mirror",
-        )
-        with patch("sys.stderr"), self.assertRaises(SystemExit):
-            run_capsule.parse_args(["--column-profile-method", "pooled"])
 
     def test_correction_options_can_be_turned_off(self):
         """Tests the --no- forms and custom values"""
@@ -778,7 +755,6 @@ class TestMain(unittest.TestCase):
 
         options = mock_run.call_args.kwargs["options"]
         self.assertTrue(options.share_column_profile)
-        self.assertEqual(options.column_profile_method, "symmetric")
         self.assertFalse(options.darkmap_when_dark_matters)
         self.assertEqual(options.darkmap_n_tiles, 5)
         self.assertTrue(options.scale_flatfield)

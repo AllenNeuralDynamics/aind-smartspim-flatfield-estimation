@@ -402,14 +402,14 @@ def synthetic_side_flats(height=160, width=200, bias=0.6):
 
 
 class TestShareColumnProfile(unittest.TestCase):
-    """Tests for the shared left-to-right profile of the laser sides"""
+    """Tests for the symmetric left-to-right profile of the laser sides' flats"""
 
     def normalized(self, profile):
         """Profile divided by its mean"""
         return profile / profile.mean()
 
-    def test_the_mirrored_layout_slope_cancels(self):
-        """Tests that every side gets the true column profile back"""
+    def test_the_layout_tilt_cancels(self):
+        """Tests that every side gets the true (symmetric) column profile back"""
         flats, columns, _ = synthetic_side_flats()
 
         shared, _ = estimation.share_column_profile(flats)
@@ -469,6 +469,19 @@ class TestShareColumnProfile(unittest.TestCase):
             # bias 0.6 across the field: exp(0.6) between the two edges
             self.assertAlmostEqual(report["tilt_removed_range"][side], np.exp(0.6), places=5)
 
+    def test_the_tilt_removed_is_not_the_range_before(self):
+        """Tests tilt_removed_range on a profile whose range is not only the tilt"""
+        flats, _, _ = synthetic_side_flats(bias=0.4)
+        x = np.linspace(-1, 1, flats["0"].shape[1])
+        flats["0"] = flats["0"] * (1 - 0.3 * x**2)[None, :]  # deeper symmetric falloff
+
+        _, report = estimation.share_column_profile({"0": flats["0"]})
+
+        self.assertAlmostEqual(report["tilt_removed_range"]["0"], np.exp(0.4), places=5)
+        self.assertNotAlmostEqual(
+            report["tilt_removed_range"]["0"], report["column_range_before"]["0"], places=2
+        )
+
     def test_symmetric_works_with_one_side(self):
         """Tests that one side alone gets its true column profile back"""
         flats, columns, rows = synthetic_side_flats()
@@ -510,7 +523,7 @@ class TestShareColumnProfile(unittest.TestCase):
         )
 
     def test_invalid_inputs_raise(self):
-        """Tests one side, different shapes and non-positive flats"""
+        """Tests no flat, different shapes and non-positive flats"""
         flats, _, _ = synthetic_side_flats()
         cases = [
             {},

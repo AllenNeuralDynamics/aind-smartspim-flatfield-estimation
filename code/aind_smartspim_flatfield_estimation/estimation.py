@@ -382,7 +382,7 @@ def share_column_profile(
     profiles = {side: flat.mean(axis=0) / flat.mean() for side, flat in arrays.items()}
     symmetric = {side: np.sqrt(profile * profile[::-1]) for side, profile in profiles.items()}
 
-    shared_flats, scales = {}, {}
+    corrected, scales = {}, {}
     for side, flat in arrays.items():
         combined = flat / profiles[side][None, :] * symmetric[side][None, :]
         scale = (
@@ -390,7 +390,7 @@ def share_column_profile(
             if scale_percentile is not None
             else float(combined.mean())
         )
-        shared_flats[side] = (combined / scale).astype(np.float32)
+        corrected[side] = (combined / scale).astype(np.float32)
         scales[side] = scale
 
     ratio = lambda profile: float(profile.max() / profile.min())  # noqa: E731
@@ -406,7 +406,7 @@ def share_column_profile(
         ),
         "scale": scales,
     }
-    return shared_flats, report
+    return corrected, report
 
 
 def write_flat_array(

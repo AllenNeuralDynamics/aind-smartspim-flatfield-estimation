@@ -137,8 +137,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=f"Number of darkest tiles the darkfield is rebuilt from. "
         f"Default: {defaults.darkmap_n_tiles}",
     )
+    parser.add_argument(
+        "--smoothness-flatfield",
+        type=float,
+        default=defaults.smoothness_flatfield,
+        help="Fallback smoothness_flatfield: used when the search winner does not hold up or "
+        "fails the plausibility check, and the incumbent the search must beat. "
+        f"Default: {defaults.smoothness_flatfield:g}",
+    )
 
     args = parser.parse_args(argv)
+
+    if args.smoothness_flatfield <= 0:
+        parser.error("--smoothness-flatfield must be greater than 0")
 
     if not 0 < args.scale_percentile <= 100:
         parser.error("--scale-percentile must be in (0, 100]")
@@ -727,6 +738,7 @@ def main(argv: Optional[List[str]] = None):
         darkmap_n_tiles=args.darkmap_n_tiles,
         share_column_profile=args.share_column_profile,
         destripe_before_fit=args.destripe_before_fit,
+        smoothness_flatfield=args.smoothness_flatfield,
     )
 
     setup_logging(

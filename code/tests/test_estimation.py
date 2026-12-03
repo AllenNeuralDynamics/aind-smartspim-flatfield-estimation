@@ -106,6 +106,9 @@ class TestCorrectionOptions(unittest.TestCase):
         self.assertIn("--drop-concentrated-planes", argv)
         self.assertIn("--darkmap-when-dark-matters", argv)
         self.assertEqual(argv[argv.index("--darkmap-n-tiles") + 1], "12")
+        self.assertEqual(
+            json.loads(argv[argv.index("--basic-config") + 1]), {"smoothness_flatfield": 5.0}
+        )
         # Capsule-side: never reaches the package.
         self.assertFalse(any("column" in flag for flag in argv))
 
@@ -123,6 +126,24 @@ class TestCorrectionOptions(unittest.TestCase):
         self.assertNotIn("--scale-flatfield", argv)
         self.assertNotIn("--drop-concentrated-planes", argv)
         self.assertNotIn("--darkmap-when-dark-matters", argv)
+
+    def test_the_fallback_smoothness_can_be_changed(self):
+        """Tests that a custom smoothness is the only key sent in --basic-config"""
+        argv = self.build(options=estimation.CorrectionOptions(smoothness_flatfield=8))
+
+        self.assertEqual(
+            json.loads(argv[argv.index("--basic-config") + 1]), {"smoothness_flatfield": 8.0}
+        )
+
+    def test_the_package_merges_the_smoothness_over_its_solver_defaults(self):
+        """Tests that only the smoothness changes in the configuration the package fits with"""
+        from aind_flatfield_correction.core.basicpy.cli import build_parser
+        from aind_flatfield_correction.core.basicpy.config import BASIC_CONFIG, load_basic_config
+
+        args = build_parser().parse_args(self.build())
+        config = load_basic_config(args.basic_config)
+
+        self.assertEqual(config, {**BASIC_CONFIG, "smoothness_flatfield": 5.0})
 
     def test_defaults_are_the_package_defaults(self):
         """Tests that the percentile and tile count follow the package"""

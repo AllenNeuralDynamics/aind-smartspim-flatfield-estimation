@@ -745,6 +745,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertFalse(run_capsule.parse_args(["--no-share-column-profile"]).share_column_profile)
         self.assertTrue(args.destripe_before_fit)
         self.assertFalse(run_capsule.parse_args(["--no-destripe-before-fit"]).destripe_before_fit)
+        self.assertEqual(args.smoothness_flatfield, 5.0)
 
     def test_correction_options_can_be_turned_off(self):
         """Tests the --no- forms and custom values"""
@@ -757,6 +758,8 @@ class TestParseArgs(unittest.TestCase):
                 "99",
                 "--darkmap-n-tiles",
                 "4",
+                "--smoothness-flatfield",
+                "7.5",
             ]
         )
 
@@ -765,6 +768,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertFalse(args.darkmap_when_dark_matters)
         self.assertEqual(args.scale_percentile, 99.0)
         self.assertEqual(args.darkmap_n_tiles, 4)
+        self.assertEqual(args.smoothness_flatfield, 7.5)
 
     def test_custom_values(self):
         """Tests that the inputs are parsed"""
@@ -791,6 +795,8 @@ class TestParseArgs(unittest.TestCase):
             ["--scale-percentile", "0"],
             ["--scale-percentile", "100.5"],
             ["--darkmap-n-tiles", "0"],
+            ["--smoothness-flatfield", "0"],
+            ["--smoothness-flatfield", "-1"],
         ):
             with self.subTest(bad=bad):
                 with patch("sys.stderr"), self.assertRaises(SystemExit):
@@ -824,12 +830,21 @@ class TestMain(unittest.TestCase):
     def test_correction_options_reach_the_run(self):
         """Tests that the parsed options are the ones passed to run_estimation"""
         with patch.object(run_capsule, "run_estimation") as mock_run:
-            run_capsule.main(["--no-darkmap-when-dark-matters", "--darkmap-n-tiles", "5"])
+            run_capsule.main(
+                [
+                    "--no-darkmap-when-dark-matters",
+                    "--darkmap-n-tiles",
+                    "5",
+                    "--smoothness-flatfield",
+                    "6",
+                ]
+            )
 
         options = mock_run.call_args.kwargs["options"]
         self.assertTrue(options.share_column_profile)
         self.assertFalse(options.darkmap_when_dark_matters)
         self.assertEqual(options.darkmap_n_tiles, 5)
+        self.assertEqual(options.smoothness_flatfield, 6.0)
         self.assertTrue(options.scale_flatfield)
 
 

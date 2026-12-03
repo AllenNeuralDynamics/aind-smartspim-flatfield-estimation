@@ -28,7 +28,7 @@ derivatives/DarkMaster_cropped.tif ┤
         - pre-fit checks: does the darkfield matter? is the signal concentrated?
         - darkfield matters: rebuilt from the darkest tiles, used if it passes its checks
         - concentrated signal: bright planes with one dominant region dropped
-        - search for smoothness_flatfield (mandatory)
+        - search for smoothness_flatfield (mandatory); fallback smoothness 5
         - plausibility check, flatfield scaled (99.9th percentile = 1), validation figures
                                    │
         then each side's flat loses the tissue-layout tilt of its left-to-right (column)
@@ -188,8 +188,9 @@ These are inputs of `run_capsule.py` (`python run_capsule.py --pyramid-level 3`)
 | `--darkmap-n-tiles` | `12` | Number of darkest tiles the darkfield is rebuilt from |
 | `--share-column-profile` / `--no-share-column-profile` | on | Remove the tissue-layout tilt from each laser side's left-to-right profile (keep its symmetric part), keeping each side's top-to-bottom shape (capsule-side, not passed to the package) |
 | `--destripe-before-fit` / `--no-destripe-before-fit` | on | Fit on planes destriped at level 0 with the destripe capsule's filter, then block-averaged to `--pyramid-level` (capsule-side, passed to the package as its stack loader) |
+| `--smoothness-flatfield` | `5` | Fallback smoothness, passed as `--basic-config '{"smoothness_flatfield": 5.0}'`. The package uses it when the search winner does not hold up on more planes or fails the plausibility check. It is also the incumbent every search candidate must beat, and the reference of the check that rejects an over-smoothed flat. The package default, 1, gave blotchy flats on SmartSPIM_777271 (side 0 of 488 and 561 with destriped input); the best SmartSPIM flats are at 4 to 10. |
 
-The last seven are grouped in `estimation.CorrectionOptions`; the first five go to the package as arguments. They, `--method fit` and `--upsample` (the capsule reads the full-resolution flatfield and darkfield) are always passed explicitly, so a change of a package default does not change the capsule.
+The last eight are grouped in `estimation.CorrectionOptions`; the first five and the smoothness go to the package as arguments. They, `--method fit` and `--upsample` (the capsule reads the full-resolution flatfield and darkfield) are always passed explicitly, so a change of a package default does not change the capsule.
 
 `TILE_PATTERN` in `estimation.py` (`\.zarr$`) is only the default that selects every zarr when no side pattern is given.
 

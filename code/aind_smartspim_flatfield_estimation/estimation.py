@@ -74,6 +74,15 @@ class CorrectionOptions:
         destripe capsule's filter, then block-averaged to the estimation
         level: the images the flatfield is applied to. See
         destripe.DestripedStackLoader. Default: True
+    smoothness_flatfield: float
+        Configured smoothness_flatfield of the package, passed with
+        --basic-config. It is the fallback: the package uses it when the
+        search winner does not hold up on more planes, or when the winner
+        fails the plausibility check and is refitted. It is also the
+        incumbent that every search candidate must beat, and the reference
+        of the check that rejects an over-smoothed flat. Default: 5.0
+        (the best SmartSPIM flats are at 4 to 10; the package default, 1,
+        gives blotchy flats).
     """
 
     scale_flatfield: bool = True
@@ -83,6 +92,7 @@ class CorrectionOptions:
     darkmap_n_tiles: int = 12
     share_column_profile: bool = True
     destripe_before_fit: bool = True
+    smoothness_flatfield: float = 5.0
 
 
 @dataclass
@@ -205,8 +215,8 @@ def build_estimate_argv(
         Regex that selects the tiles. Default: all the zarr tiles.
         Use build_tile_pattern to select the tiles of one side.
     options: CorrectionOptions
-        Scaling, plane filter and darkfield rebuild options. Every one
-        is passed explicitly. Default: CorrectionOptions()
+        Scaling, plane filter, darkfield rebuild and fallback smoothness
+        options. Every one is passed explicitly. Default: CorrectionOptions()
 
     Returns
     -------
@@ -235,6 +245,9 @@ def build_estimate_argv(
         str(options.scale_percentile),
         "--darkmap-n-tiles",
         str(options.darkmap_n_tiles),
+        # Merged over the package's solver defaults: only the smoothness changes.
+        "--basic-config",
+        json.dumps({"smoothness_flatfield": float(options.smoothness_flatfield)}),
     ]
 
     if options.drop_concentrated_planes:

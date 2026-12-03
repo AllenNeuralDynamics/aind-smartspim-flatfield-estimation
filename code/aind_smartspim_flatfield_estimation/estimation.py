@@ -9,7 +9,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import tifffile as tif
@@ -68,6 +68,12 @@ class CorrectionOptions:
         laser side's flat (its symmetric part is kept), while each side
         keeps its own top-to-bottom shape. See share_column_profile.
         Default: True
+    destripe_before_fit: bool
+        Capsule-side, passed to the package as its stack loader. True to
+        fit the flatfield on planes destriped at full resolution with the
+        destripe capsule's filter, then block-averaged to the estimation
+        level: the images the flatfield is applied to. See
+        destripe.DestripedStackLoader. Default: True
     """
 
     scale_flatfield: bool = True
@@ -76,6 +82,7 @@ class CorrectionOptions:
     darkmap_when_dark_matters: bool = True
     darkmap_n_tiles: int = 12
     share_column_profile: bool = True
+    destripe_before_fit: bool = True
 
 
 @dataclass
@@ -242,7 +249,7 @@ def build_estimate_argv(
     return argv
 
 
-def run_estimate(argv: List[str]) -> None:
+def run_estimate(argv: List[str], stack_loader: Optional[Callable] = None) -> None:
     """
     Runs the package estimation.
 
@@ -250,12 +257,16 @@ def run_estimate(argv: List[str]) -> None:
     ----------
     argv: List[str]
         Arguments from build_estimate_argv.
+    stack_loader: Optional[Callable]
+        Reads the fitting stack instead of the package loader, for
+        example a destripe.DestripedStackLoader. Default: None, the
+        package reads the tiles as they are.
     """
     # Imported here because the package loads jax, which is slow.
     from aind_flatfield_correction.core.basicpy.cli import main
 
     try:
-        main(argv)
+        main(argv, stack_loader=stack_loader)
     except SystemExit as error:
         # argparse exits with SystemExit, which is not an Exception and
         # would skip the stage_failure log of the capsule.

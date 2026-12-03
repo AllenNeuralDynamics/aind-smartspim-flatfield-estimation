@@ -15,10 +15,16 @@ A separate flatfield is computed for each channel (laser) and each laser side th
 ```
 preprocess_<channel>.json ──► channel folder (s3://.../<channel> or local)
                                    │
+                                   ▼
+        destripe.DestripedStackLoader (capsule), per laser side
+        - planes from 4 zarr chunks spread over the middle 60% of Z of each tile
+        - destriped at level 0 with the destripe capsule's filter
+        - block mean down to pyramid level 2
+                                   │
 derivatives/DarkMaster_cropped.tif ┤
                                    ▼
         aind-flatfield-correction (joint fit + parameter search)
-        - tiles at pyramid level 2, darkfield subtracted before the fit
+        - destriped planes at pyramid level 2, darkfield subtracted before the fit
         - pre-fit checks: does the darkfield matter? is the signal concentrated?
         - darkfield matters: rebuilt from the darkest tiles, used if it passes its checks
         - concentrated signal: bright planes with one dominant region dropped
@@ -41,7 +47,7 @@ derivatives/DarkMaster_cropped.tif ┤
 
 The flatfield is scaled so that its 99.9th percentile, not its mean, is 1: dividing by it brightens the dim edges of the tile and leaves the bright centre unchanged. When the package rebuilds the darkfield from the darkest tiles, `estimated_dark_laser_…tif` is that darkfield instead of `DarkMaster_cropped.tif`, and the destripe capsule must subtract it when it applies the flatfield. The `processing.json` notes and a warning say when this happened, when the darkfield mattered but the rebuilt one failed its checks (the microscope darkfield is then kept), when planes with concentrated signal were dropped, and when the flatfield could not be scaled. `processing.json` keeps a summary of the darkfield decision; the full record is in the package sidecar (`sidecar_path`).
 
-The flatfield is estimated on the raw (not destriped) tiles. The destripe capsule applies it after destriping.
+**Why the fit is on destriped planes.** The destripe capsule applies the flatfield to destriped images, `(destriped − dark) / flat`, so the flat is fitted on images processed the same way. `destripe.DestripedStackLoader` is handed to the package as its stack loader. For each tile it reads the fitting planes at full resolution (level 0), destripes each plane with `aind_smartspim_destripe.filtering.filter_stripes` using the destripe capsule's settings (no-cells sigma 128, cells sigma 64, `microscope_high_int` 2500, no shadow correction, stored as uint16), and block-averages it down to `--pyramid-level`. The package then subtracts the darkfield and fits as before. The destriping runs at full resolution because the filter settings (sigma in pixels) are those of full-resolution planes. A full-resolution zarr chunk is 128 planes deep, so the planes of each tile come from 4 whole chunks spread over the middle 60% of Z, not from evenly spaced planes: this reads about a quarter of the data that evenly spaced planes would. The settings are written to `processing.json` (`fit_input`). The package sidecar names the loader (`stack_loader`). `--no-destripe-before-fit` fits on the raw tiles, as before version 1.4.0. Known effect, from the dev test: the filter bends the bottom overlap rows of each tile (the steep bottom falloff of the illumination looks like a stripe to it), and a flat fitted on destriped tiles keeps that bend.
 
 ### When the capsule fails
 
@@ -62,9 +68,11 @@ aind-smartspim-flatfield-estimation/
 ├── code/
 │   ├── run_capsule.py                          # Entry point (Code Ocean capsule)
 │   ├── aind_smartspim_flatfield_estimation/
+│   │   ├── destripe.py                         # Destriped fitting planes (stack loader for the package)
 │   │   ├── estimation.py                       # Package arguments, sidecar report, flatfield tifs, errors
 │   │   └── utils.py                            # Metadata, folders, resource monitor, processing.json
 │   └── tests/
+│       ├── test_destripe.py
 │       ├── test_estimation.py
 │       ├── test_run_capsule.py
 │       └── test_utils.py
@@ -81,6 +89,8 @@ Python 3.10 or 3.11. The estimation dependencies (BaSiCPy, jax, numpy, zarr, das
 | Package | Version |
 |---------|---------|
 | aind-flatfield-correction | pinned git commit (see `pyproject.toml`) |
+| aind-smartspim-destripe | pinned git commit (see `pyproject.toml`); the destriping filter |
+| PyWavelets, scikit-image, scipy | needed by aind-smartspim-destripe, which does not declare them |
 | aind-data-schema | 2.8.0 |
 | aind-data-schema-models | >=5.7.1,<6 |
 | log-schema | 0.2.10.dev1 |
@@ -177,8 +187,9 @@ These are inputs of `run_capsule.py` (`python run_capsule.py --pyramid-level 3`)
 | `--darkmap-when-dark-matters` / `--no-darkmap-when-dark-matters` | on | Rebuild the darkfield from the darkest tiles when the pre-fit check finds that the darkfield matters; it is used only if it passes its own checks |
 | `--darkmap-n-tiles` | `12` | Number of darkest tiles the darkfield is rebuilt from |
 | `--share-column-profile` / `--no-share-column-profile` | on | Remove the tissue-layout tilt from each laser side's left-to-right profile (keep its symmetric part), keeping each side's top-to-bottom shape (capsule-side, not passed to the package) |
+| `--destripe-before-fit` / `--no-destripe-before-fit` | on | Fit on planes destriped at level 0 with the destripe capsule's filter, then block-averaged to `--pyramid-level` (capsule-side, passed to the package as its stack loader) |
 
-The last six are grouped in `estimation.CorrectionOptions`; the first five go to the package. They, `--method fit` and `--upsample` (the capsule reads the full-resolution flatfield and darkfield) are always passed explicitly, so a change of a package default does not change the capsule.
+The last seven are grouped in `estimation.CorrectionOptions`; the first five go to the package as arguments. They, `--method fit` and `--upsample` (the capsule reads the full-resolution flatfield and darkfield) are always passed explicitly, so a change of a package default does not change the capsule.
 
 `TILE_PATTERN` in `estimation.py` (`\.zarr$`) is only the default that selects every zarr when no side pattern is given.
 
@@ -196,9 +207,9 @@ build_estimate_argv(channel_path, darkfield_path, output_folder, output_name, py
 Builds the package command-line arguments. `--validate` is on by default. `--skip-search` is never added. The scaling, plane filter and darkfield rebuild options come from `options`.
 
 ```python
-run_estimate(argv)
+run_estimate(argv, stack_loader=None)
 ```
-Runs the package estimation.
+Runs the package estimation. `stack_loader` replaces the package's reading of the fitting planes (see `destripe.py`).
 
 ```python
 read_estimation_report(sidecar_path)
@@ -219,6 +230,20 @@ Replaces each side's column profile c_s(x) by its symmetric part S_s(x) = sqrt(c
 write_dark(darkfield_path, channel_name, side, results_folder)
 ```
 Writes `estimated_dark_laser_<channel>_side_<side>.tif` (float32): the darkfield the package subtracted for that channel and laser side.
+
+### `destripe.py`
+
+```python
+DestripedStackLoader(n_chunks=4, n_workers=None)
+```
+Stack loader with the signature of the package's `tiles.load_fit_stack`. It returns the same `FitStack` at the estimation level, before the darkfield subtraction, made of destriped planes. One worker process per tile; `None` chooses the count from the CPUs and the available memory. `describe()` returns the settings recorded in `processing.json`.
+
+```python
+pick_chunk_planes(z_dim, chunk_depth, n_planes, n_chunks=4)
+destripe_plane(plane)
+block_mean(plane, factor, shape)
+```
+The plane choice (a few chunks in the middle 60% of Z), the destripe capsule's filter on one plane, and the downsampling.
 
 ### `utils.py`
 

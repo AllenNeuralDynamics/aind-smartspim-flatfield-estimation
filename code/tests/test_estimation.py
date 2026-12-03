@@ -178,7 +178,20 @@ class TestRunEstimate(unittest.TestCase):
         ):
             estimation.run_estimate(["a", "b"])
 
-        fake_module.main.assert_called_once_with(["a", "b"])
+        fake_module.main.assert_called_once_with(["a", "b"], stack_loader=None)
+
+    def test_passes_the_stack_loader_to_the_package(self):
+        """Tests that a stack loader reaches the package main"""
+        fake_module = MagicMock()
+        loader = object()
+
+        with patch.dict(
+            "sys.modules",
+            {"aind_flatfield_correction.core.basicpy.cli": fake_module},
+        ):
+            estimation.run_estimate(["a"], stack_loader=loader)
+
+        fake_module.main.assert_called_once_with(["a"], stack_loader=loader)
 
 
 class TestRunEstimateExit(unittest.TestCase):

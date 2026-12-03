@@ -14,7 +14,13 @@ classifiers = [
     "Programming Language :: Python :: 3"
 ]
 dependencies = [
-    "aind-flatfield-correction @ git+https://github.com/AllenNeuralDynamics/aind-flatfield-correction.git@5417874e54fa9fac088a3f96f81691e69828cc77",
+    "aind-flatfield-correction @ git+https://github.com/AllenNeuralDynamics/aind-flatfield-correction.git@25d0e603dd903ccdd41caed5cffe76a78e978e55",
+    # The destriping filter. It does not declare its own dependencies
+    # (PyWavelets, scikit-image, scipy), so they are listed here.
+    "aind-smartspim-destripe @ git+https://github.com/AllenNeuralDynamics/aind-smartspim-destripe.git@ec496f91b782a932f28aade23b3c928ccaa6d1a7",
+    "PyWavelets",
+    "scikit-image",
+    "scipy",
     "aind-data-schema==2.8.0",
     "aind-data-schema-models>=5.7.1,<6",
     "log-schema==0.2.10.dev1",

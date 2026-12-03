@@ -10,10 +10,15 @@ RUN apt-get update && \
 
 # Create conda environment and install dependencies.
 # aind-flatfield-correction brings BaSiCPy, jax, numpy, zarr, dask, boto3 and
-# the other estimation dependencies with its own pins.
+# the other estimation dependencies with its own pins. aind-smartspim-destripe
+# brings the destriping filter but does not declare its own dependencies.
 RUN conda create -y -n flatfield_estimation python=3.10 && \
     /opt/conda/envs/flatfield_estimation/bin/pip install --no-cache-dir \
-        "aind-flatfield-correction @ git+https://github.com/AllenNeuralDynamics/aind-flatfield-correction.git@5417874e54fa9fac088a3f96f81691e69828cc77" \
+        "aind-flatfield-correction @ git+https://github.com/AllenNeuralDynamics/aind-flatfield-correction.git@25d0e603dd903ccdd41caed5cffe76a78e978e55" \
+        "aind-smartspim-destripe @ git+https://github.com/AllenNeuralDynamics/aind-smartspim-destripe.git@ec496f91b782a932f28aade23b3c928ccaa6d1a7" \
+        PyWavelets \
+        scikit-image \
+        scipy \
         aind-data-schema==2.8.0 \
         "aind-data-schema-models>=5.7.1,<6" \
         log-schema==0.2.10.dev1 \

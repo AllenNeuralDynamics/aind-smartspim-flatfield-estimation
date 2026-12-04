@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 # Defaults of the capsule inputs. See parse_args.
 # Microscope darkfield, relative to the data folder. The destripe capsule
 # subtracts the same file when it applies the flats.
-DEFAULT_DARKFIELD_RELATIVE_PATH = "derivatives/DarkMaster_cropped.tif"
+DEFAULT_DARKFIELD_RELATIVE_PATH = "DarkMaster_cropped.tif"
 # Zarr multiscale level used for the fit.
 DEFAULT_PYRAMID_LEVEL = 2
 # Budget of the parameter search PER CALL, that is per channel and laser

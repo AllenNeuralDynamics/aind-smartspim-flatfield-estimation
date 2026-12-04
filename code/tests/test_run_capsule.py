@@ -15,7 +15,7 @@ import tifffile as tif
 sys.modules.setdefault("log_schema", MagicMock())
 
 import run_capsule  # noqa: E402
-from aind_smartspim_flatfield_estimation import estimation  # noqa: E402
+from aind_smartspim_flatfield_estimation import destripe, estimation  # noqa: E402
 
 RESOURCES_DIR = Path(__file__).resolve().parent / "resources"
 
@@ -46,11 +46,13 @@ class FakePackage:
         self.sidecars = sidecars or {}
         self.fail_on = fail_on
         self.calls = []
+        self.stack_loaders = []
 
-    def __call__(self, argv):
+    def __call__(self, argv, stack_loader=None):
         output_name = argv[argv.index("--output-name") + 1]
         output_folder = Path(argv[argv.index("--output-folder") + 1])
         self.calls.append(argv)
+        self.stack_loaders.append(stack_loader)
 
         channel = output_name.rsplit("_side_", 1)[0]
         if channel == self.fail_on:
@@ -180,6 +182,37 @@ class TestRunEstimation(unittest.TestCase):
             )
         self.assertEqual(len(self.data_processes()), 2)
 
+    def test_the_fit_is_on_destriped_planes_by_default(self):
+        """Tests that the package gets the destriping loader and that it is recorded"""
+        self.add_channel("ch_a")
+        fake = FakePackage()
+
+        self.run_with(fake)
+
+        self.assertIsInstance(fake.stack_loaders[0], destripe.DestripedStackLoader)
+        fit_input = self.data_processes()[0]["output_parameters"]["fit_input"]
+        self.assertTrue(fit_input["destriped"])
+        self.assertEqual(fit_input["no_cells_config"]["sigma"], 128)
+        self.assertEqual(
+            fit_input["z_sampling"], "aind_flatfield_correction.core.basicpy.tiles.pick_z_planes"
+        )
+
+    def test_destriping_can_be_turned_off(self):
+        """Tests that without destriping the package reads the tiles as they are"""
+        self.add_channel("ch_a")
+        fake = FakePackage()
+
+        with patch.object(estimation, "run_estimate", fake):
+            run_capsule.run_estimation(
+                self.data,
+                self.results,
+                options=estimation.CorrectionOptions(destripe_before_fit=False),
+            )
+
+        self.assertEqual(fake.stack_loaders, [None])
+        fit_input = self.data_processes()[0]["output_parameters"]["fit_input"]
+        self.assertEqual(fit_input, {"destriped": False})
+
     def test_error_in_the_package_is_raised(self):
         """Tests that a package failure is not hidden"""
         self.add_channel("ch_a")
@@ -194,7 +227,7 @@ class TestRunEstimation(unittest.TestCase):
         self.add_channel("ch_a")
 
         with self.assertRaises(FileNotFoundError):
-            with patch.object(estimation, "run_estimate", lambda argv: None):
+            with patch.object(estimation, "run_estimate", lambda argv, stack_loader=None: None):
                 run_capsule.run_estimation(self.data, self.results)
 
     def test_suspicious_flatfield_is_logged_not_raised(self):
@@ -273,11 +306,11 @@ class TestRunEstimation(unittest.TestCase):
         self.add_channel("ch_b")
         fake = FakePackage()
 
-        def fail_second(argv):
+        def fail_second(argv, stack_loader=None):
             # glob order is not guaranteed, so fail whichever runs second
             if fake.calls:
                 raise RuntimeError("solver failed")
-            fake(argv)
+            fake(argv, stack_loader)
 
         with self.assertRaises(RuntimeError):
             self.run_with(fail_second)
@@ -503,8 +536,8 @@ class TestPerSide(TestRunEstimation):
         self.add_channel("ch_a")
 
         class BadSideOne(FakePackage):
-            def __call__(self, argv):
-                super().__call__(argv)
+            def __call__(self, argv, stack_loader=None):
+                super().__call__(argv, stack_loader)
                 name = argv[argv.index("--output-name") + 1]
                 if name.endswith("_side_1"):
                     folder = Path(argv[argv.index("--output-folder") + 1])
@@ -712,6 +745,9 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(args.darkmap_n_tiles, 12)
         self.assertTrue(args.share_column_profile)
         self.assertFalse(run_capsule.parse_args(["--no-share-column-profile"]).share_column_profile)
+        self.assertTrue(args.destripe_before_fit)
+        self.assertFalse(run_capsule.parse_args(["--no-destripe-before-fit"]).destripe_before_fit)
+        self.assertEqual(args.smoothness_flatfield, 5.0)
 
     def test_correction_options_can_be_turned_off(self):
         """Tests the --no- forms and custom values"""
@@ -724,6 +760,8 @@ class TestParseArgs(unittest.TestCase):
                 "99",
                 "--darkmap-n-tiles",
                 "4",
+                "--smoothness-flatfield",
+                "7.5",
             ]
         )
 
@@ -732,6 +770,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertFalse(args.darkmap_when_dark_matters)
         self.assertEqual(args.scale_percentile, 99.0)
         self.assertEqual(args.darkmap_n_tiles, 4)
+        self.assertEqual(args.smoothness_flatfield, 7.5)
 
     def test_custom_values(self):
         """Tests that the inputs are parsed"""
@@ -758,6 +797,8 @@ class TestParseArgs(unittest.TestCase):
             ["--scale-percentile", "0"],
             ["--scale-percentile", "100.5"],
             ["--darkmap-n-tiles", "0"],
+            ["--smoothness-flatfield", "0"],
+            ["--smoothness-flatfield", "-1"],
         ):
             with self.subTest(bad=bad):
                 with patch("sys.stderr"), self.assertRaises(SystemExit):
@@ -791,12 +832,21 @@ class TestMain(unittest.TestCase):
     def test_correction_options_reach_the_run(self):
         """Tests that the parsed options are the ones passed to run_estimation"""
         with patch.object(run_capsule, "run_estimation") as mock_run:
-            run_capsule.main(["--no-darkmap-when-dark-matters", "--darkmap-n-tiles", "5"])
+            run_capsule.main(
+                [
+                    "--no-darkmap-when-dark-matters",
+                    "--darkmap-n-tiles",
+                    "5",
+                    "--smoothness-flatfield",
+                    "6",
+                ]
+            )
 
         options = mock_run.call_args.kwargs["options"]
         self.assertTrue(options.share_column_profile)
         self.assertFalse(options.darkmap_when_dark_matters)
         self.assertEqual(options.darkmap_n_tiles, 5)
+        self.assertEqual(options.smoothness_flatfield, 6.0)
         self.assertTrue(options.scale_flatfield)
 
 

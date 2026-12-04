@@ -9,7 +9,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import tifffile as tif
@@ -68,6 +68,21 @@ class CorrectionOptions:
         laser side's flat (its symmetric part is kept), while each side
         keeps its own top-to-bottom shape. See share_column_profile.
         Default: True
+    destripe_before_fit: bool
+        Capsule-side, passed to the package as its stack loader. True to
+        fit the flatfield on planes destriped at full resolution with the
+        destripe capsule's filter, then block-averaged to the estimation
+        level: the images the flatfield is applied to. See
+        destripe.DestripedStackLoader. Default: True
+    smoothness_flatfield: float
+        Configured smoothness_flatfield of the package, passed with
+        --basic-config. It is the fallback: the package uses it when the
+        search winner does not hold up on more planes, or when the winner
+        fails the plausibility check and is refitted. It is also the
+        incumbent that every search candidate must beat, and the reference
+        of the check that rejects an over-smoothed flat. Default: 5.0
+        (the best SmartSPIM flats are at 4 to 10; the package default, 1,
+        gives blotchy flats).
     """
 
     scale_flatfield: bool = True
@@ -76,6 +91,8 @@ class CorrectionOptions:
     darkmap_when_dark_matters: bool = True
     darkmap_n_tiles: int = 12
     share_column_profile: bool = True
+    destripe_before_fit: bool = True
+    smoothness_flatfield: float = 5.0
 
 
 @dataclass
@@ -198,8 +215,8 @@ def build_estimate_argv(
         Regex that selects the tiles. Default: all the zarr tiles.
         Use build_tile_pattern to select the tiles of one side.
     options: CorrectionOptions
-        Scaling, plane filter and darkfield rebuild options. Every one
-        is passed explicitly. Default: CorrectionOptions()
+        Scaling, plane filter, darkfield rebuild and fallback smoothness
+        options. Every one is passed explicitly. Default: CorrectionOptions()
 
     Returns
     -------
@@ -228,6 +245,9 @@ def build_estimate_argv(
         str(options.scale_percentile),
         "--darkmap-n-tiles",
         str(options.darkmap_n_tiles),
+        # Merged over the package's solver defaults: only the smoothness changes.
+        "--basic-config",
+        json.dumps({"smoothness_flatfield": float(options.smoothness_flatfield)}),
     ]
 
     if options.drop_concentrated_planes:
@@ -242,7 +262,7 @@ def build_estimate_argv(
     return argv
 
 
-def run_estimate(argv: List[str]) -> None:
+def run_estimate(argv: List[str], stack_loader: Optional[Callable] = None) -> None:
     """
     Runs the package estimation.
 
@@ -250,12 +270,16 @@ def run_estimate(argv: List[str]) -> None:
     ----------
     argv: List[str]
         Arguments from build_estimate_argv.
+    stack_loader: Optional[Callable]
+        Reads the fitting stack instead of the package loader, for
+        example a destripe.DestripedStackLoader. Default: None, the
+        package reads the tiles as they are.
     """
     # Imported here because the package loads jax, which is slow.
     from aind_flatfield_correction.core.basicpy.cli import main
 
     try:
-        main(argv)
+        main(argv, stack_loader=stack_loader)
     except SystemExit as error:
         # argparse exits with SystemExit, which is not an Exception and
         # would skip the stage_failure log of the capsule.

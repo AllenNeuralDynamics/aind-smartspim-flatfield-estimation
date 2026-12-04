@@ -16,7 +16,7 @@ import numpy as np
 from aind_data_schema.components.identifiers import Code
 from aind_data_schema.core.processing import DataProcess, ProcessName, ProcessStage
 from aind_flatfield_correction.core.basicpy.config import get_cpu_limit
-from aind_smartspim_flatfield_estimation import estimation, utils
+from aind_smartspim_flatfield_estimation import destripe, estimation, utils
 from aind_smartspim_flatfield_estimation.__init__ import (
     __maintainers__,
     __pipeline_name__,
@@ -123,14 +123,33 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "shape. Default: on",
     )
     parser.add_argument(
+        "--destripe-before-fit",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.destripe_before_fit,
+        help="Fit the flatfield on planes destriped at full resolution with the destripe "
+        "capsule's filter, then block-averaged to --pyramid-level: the images the flatfield "
+        "is applied to. Default: on",
+    )
+    parser.add_argument(
         "--darkmap-n-tiles",
         type=int,
         default=defaults.darkmap_n_tiles,
         help=f"Number of darkest tiles the darkfield is rebuilt from. "
         f"Default: {defaults.darkmap_n_tiles}",
     )
+    parser.add_argument(
+        "--smoothness-flatfield",
+        type=float,
+        default=defaults.smoothness_flatfield,
+        help="Fallback smoothness_flatfield: used when the search winner does not hold up or "
+        "fails the plausibility check, and the incumbent the search must beat. "
+        f"Default: {defaults.smoothness_flatfield:g}",
+    )
 
     args = parser.parse_args(argv)
+
+    if args.smoothness_flatfield <= 0:
+        parser.error("--smoothness-flatfield must be greater than 0")
 
     if not 0 < args.scale_percentile <= 100:
         parser.error("--scale-percentile must be in (0, 100]")
@@ -418,6 +437,10 @@ def estimate_channel_side(
         "flatfield_estimation", channel_name, f"side_{side}"
     )
 
+    # The flat is applied to destriped images, so it is fitted on them.
+    stack_loader = destripe.DestripedStackLoader() if options.destripe_before_fit else None
+    fit_input = stack_loader.describe() if stack_loader else {"destriped": False}
+
     start_time = datetime.now(timezone.utc)
     resource_monitor = utils.ResourceMonitor(
         interval_seconds=RESOURCE_MONITOR_INTERVAL_SECONDS
@@ -434,7 +457,8 @@ def estimate_channel_side(
                 max_search_minutes=search_budget_minutes,
                 tile_pattern=estimation.build_tile_pattern(tile_ids),
                 options=options,
-            )
+            ),
+            stack_loader=stack_loader,
         )
     finally:
         resource_monitor.stop()
@@ -517,6 +541,7 @@ def estimate_channel_side(
             "n_tiles": len(tile_ids),
             "darkfield_path": str(darkfield_path),
             "correction_options": asdict(options),
+            "fit_input": fit_input,
             "estimation_folder": str(estimation_folder),
             "flatfield_params": report.params,
             "basic_config": report.sidecar.get("basic_config"),
@@ -712,6 +737,8 @@ def main(argv: Optional[List[str]] = None):
         darkmap_when_dark_matters=args.darkmap_when_dark_matters,
         darkmap_n_tiles=args.darkmap_n_tiles,
         share_column_profile=args.share_column_profile,
+        destripe_before_fit=args.destripe_before_fit,
+        smoothness_flatfield=args.smoothness_flatfield,
     )
 
     setup_logging(

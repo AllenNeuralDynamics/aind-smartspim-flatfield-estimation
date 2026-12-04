@@ -88,7 +88,7 @@ Python 3.10 or 3.11. The estimation dependencies (BaSiCPy, jax, numpy, zarr, das
 
 | Package | Version |
 |---------|---------|
-| aind-flatfield-correction | pinned git commit (see `pyproject.toml`) |
+| aind-flatfield-correction | `dev` branch (see `pyproject.toml`): the capsule follows the package development branch |
 | aind-smartspim-destripe | pinned git commit (see `pyproject.toml`); the destriping filter |
 | PyWavelets, scikit-image, scipy | needed by aind-smartspim-destripe, which does not declare them |
 | aind-data-schema | 2.8.0 |

@@ -5,3 +5,5 @@ FROM $REGISTRY_HOST/codeocean/aind-smartspim-flatfield-estimation:si-0.0.4
 ARG DEBIAN_FRONTEND=noninteractive
 ARG GIT_ASKPASS
 COPY git-ask-pass /
+
+RUN pip install git+https://github.com/AllenNeuralDynamics/aind-flatfield-correction.git

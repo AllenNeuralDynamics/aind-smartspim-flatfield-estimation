@@ -193,7 +193,9 @@ class TestRunEstimation(unittest.TestCase):
         fit_input = self.data_processes()[0]["output_parameters"]["fit_input"]
         self.assertTrue(fit_input["destriped"])
         self.assertEqual(fit_input["no_cells_config"]["sigma"], 128)
-        self.assertEqual(fit_input["z_sampling"]["n_chunks_per_tile"], 4)
+        self.assertEqual(
+            fit_input["z_sampling"], "aind_flatfield_correction.core.basicpy.tiles.pick_z_planes"
+        )
 
     def test_destriping_can_be_turned_off(self):
         """Tests that without destriping the package reads the tiles as they are"""

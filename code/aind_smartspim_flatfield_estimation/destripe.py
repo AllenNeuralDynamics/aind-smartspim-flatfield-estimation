@@ -8,10 +8,13 @@ resolution, destripes them with the filter of the destripe capsule
 (aind-smartspim-destripe), and block-averages them down to the
 estimation level. The package then subtracts the darkfield and fits.
 
-The planes come from a few whole zarr chunks spread over the middle of
-each tile, not from evenly spaced Z indices: a full-resolution chunk is
-128 planes deep, so evenly spaced planes would read almost the whole
-middle of every tile.
+The planes are the Z indices the package fits on raw tiles
+(tiles.pick_z_planes: evenly spaced over the middle 60% of Z). A
+full-resolution zarr chunk is 128 planes deep, so this reads every chunk
+of the middle of each tile. Taking the planes from a few chunks only is
+cheaper but wrong: the planes of one chunk are near-copies, and on
+SmartSPIM_777271 the fit then lost the left-to-right falloff of the flat
+(dev test diag_destripe_smoothness).
 """
 
 import logging
@@ -32,83 +35,9 @@ NO_CELLS_CONFIG = {"wavelet": "db3", "level": None, "sigma": 128, "max_threshold
 CELLS_CONFIG = {"wavelet": "db3", "level": None, "sigma": 64, "max_threshold": 3}
 MICROSCOPE_HIGH_INT = 2500
 
-# Fraction of Z left out at each end of a tile, as in the package
-# (tiles.pick_z_planes): the planes near the ends are mostly background.
-EDGE_FRACTION = 0.2
-# Number of full-resolution zarr chunks the planes of one tile come from.
-DEFAULT_N_CHUNKS = 4
 # Level the planes are read and destriped at.
 FULL_RESOLUTION_LEVEL = 0
 UINT16_MAX = 65535
-
-
-def pick_chunk_planes(
-    z_dim: int,
-    chunk_depth: int,
-    n_planes: int,
-    n_chunks: int = DEFAULT_N_CHUNKS,
-    edge_fraction: float = EDGE_FRACTION,
-) -> np.ndarray:
-    """
-    Chooses about n_planes Z indices inside a few zarr chunks.
-
-    The chunks are spread evenly over the middle of the tile (without
-    edge_fraction of Z at each end). Each chunk gives the same number of
-    evenly spaced planes, inside the middle part.
-
-    Parameters
-    ----------
-    z_dim: int
-        Number of Z planes of the tile.
-    chunk_depth: int
-        Depth of one zarr chunk in Z.
-    n_planes: int
-        Number of planes wanted. The result has at most this many.
-    n_chunks: int
-        Number of chunks to take the planes from. Default: 4
-    edge_fraction: float
-        Fraction of Z left out at each end. Default: 0.2
-
-    Raises
-    ------
-    ValueError:
-        If z_dim, chunk_depth, n_planes or n_chunks is less than 1.
-
-    Returns
-    -------
-    np.ndarray
-        Sorted, unique Z indices, shape (n,), with n <= n_planes.
-    """
-    if min(z_dim, chunk_depth, n_planes, n_chunks) < 1:
-        raise ValueError(
-            f"z_dim, chunk_depth, n_planes and n_chunks must be at least 1, got "
-            f"{z_dim}, {chunk_depth}, {n_planes}, {n_chunks}"
-        )
-
-    start = int(z_dim * edge_fraction)
-    end = z_dim - start
-    if end - start < 1:  # thin stack: use all of it
-        start, end = 0, z_dim
-
-    first_chunk, last_chunk = start // chunk_depth, (end - 1) // chunk_depth
-    n_available = last_chunk - first_chunk + 1
-    chunks = np.unique(
-        np.linspace(first_chunk, last_chunk, min(n_chunks, n_available)).round().astype(int)
-    )
-
-    per_chunk = math.ceil(n_planes / len(chunks))
-    picks = []
-    for chunk in chunks:
-        low = max(int(chunk) * chunk_depth, start)
-        high = min((int(chunk) + 1) * chunk_depth, end)
-        count = min(per_chunk, high - low)
-        picks.append(np.linspace(low, high - 1, count).round().astype(int))
-
-    z_indices = np.unique(np.concatenate(picks))
-    if z_indices.size > n_planes:  # trim evenly, keep every chunk
-        keep = np.linspace(0, z_indices.size - 1, n_planes).round().astype(int)
-        z_indices = z_indices[keep]
-    return z_indices
 
 
 def destripe_plane(plane: np.ndarray) -> np.ndarray:
@@ -241,20 +170,14 @@ class DestripedStackLoader:
 
     Parameters
     ----------
-    n_chunks: int
-        Number of full-resolution zarr chunks the planes of one tile come
-        from. Default: 4
     n_workers: Optional[int]
         Worker processes, one tile each. None chooses from the CPU count
         and the available memory. Default: None
     """
 
-    def __init__(self, n_chunks: int = DEFAULT_N_CHUNKS, n_workers: Optional[int] = None):
-        if n_chunks < 1:
-            raise ValueError(f"n_chunks must be at least 1, got {n_chunks}")
+    def __init__(self, n_workers: Optional[int] = None):
         if n_workers is not None and n_workers < 1:
             raise ValueError(f"n_workers must be at least 1, got {n_workers}")
-        self.n_chunks = n_chunks
         self.n_workers = n_workers
 
     def describe(self) -> Dict:
@@ -275,10 +198,8 @@ class DestripedStackLoader:
             "microscope_high_int": MICROSCOPE_HIGH_INT,
             "destripe_level": FULL_RESOLUTION_LEVEL,
             "downsampling": "block mean",
-            "z_sampling": {
-                "n_chunks_per_tile": self.n_chunks,
-                "edge_fraction": EDGE_FRACTION,
-            },
+            # The planes the package fits on raw tiles.
+            "z_sampling": "aind_flatfield_correction.core.basicpy.tiles.pick_z_planes",
         }
 
     def _worker_count(self, n_tiles: int, chunk_bytes: int) -> int:
@@ -338,6 +259,7 @@ class DestripedStackLoader:
             FitStack,
             TileRecord,
             open_tile,
+            pick_z_planes,
             probe_tile_shapes,
         )
 
@@ -362,14 +284,15 @@ class DestripedStackLoader:
             chunk_bytes = max(
                 chunk_bytes, chunk_depth * full.shape[1] * full.shape[2] * full.dtype.itemsize
             )
-            z_indices = pick_chunk_planes(full.shape[0], chunk_depth, n_planes, self.n_chunks)
+            z_indices = pick_z_planes(full.shape[0], n_planes)
             jobs.append((tile, z_indices, chunk_depth, (small[1], small[2])))
 
         n_workers = self._worker_count(len(tiles), chunk_bytes)
+        n_chunks = sum(np.unique(job[1] // job[2]).size for job in jobs)
         logger.info(
             f"Destriping {sum(len(job[1]) for job in jobs)} planes of {len(tiles)} tiles at "
-            f"level {FULL_RESOLUTION_LEVEL} ({n_planes} planes per tile from up to "
-            f"{self.n_chunks} chunks), {n_workers} workers, then block mean to level {level}"
+            f"level {FULL_RESOLUTION_LEVEL} ({n_planes} evenly spaced planes per tile, "
+            f"{n_chunks} chunks read), {n_workers} workers, then block mean to level {level}"
         )
         results = self._run(base_path, jobs, factor, n_workers)
 
